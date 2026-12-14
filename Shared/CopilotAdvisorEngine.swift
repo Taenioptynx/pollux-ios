@@ -1,0 +1,213 @@
+import Foundation
+
+/// Human-in-the-loop Copilot Advisor Engine for iOS ("模型参谋，我来操作").
+///
+/// Supports two trigger modes:
+/// 1. Screenshot via Back Tap / Action Button Shortcut (`AppIntents`) -> Apple Vision OCR + compact JPEG
+/// 2. Text via Pollux Keyboard -> current input draft (`documentContextBeforeInput`) + clipboard
+///
+/// Dual-backend routing: Pollux Host (TCP 8766) first -> Direct OpenAI-compatible API fallback.
+final class CopilotAdvisorEngine {
+    static let shared = CopilotAdvisorEngine()
+
+    private let store = PolluxSharedStore.shared
+    private let hostClient = HostTcpCopilotClient()
+    private let directClient = DirectLlmClient()
+
+    private init() {}
+
+    @discardableResult
+    func requestAdvice(
+        imageData: Data?,
+        clipboardText: String?,
+        draftText: String?,
+        userHint: String = "",
+        sourceDesc: String = "屏幕截图"
+    ) async -> CopilotAdvice? {
+        let cfg = store.loadConfig()
+        let cleanHint = userHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanClip = clipboardText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanDraft = draftText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let priorAdvice = store.loadSnapshot().advice
+        store.saveSnapshot(CopilotSharedSnapshot(
+            loading: true,
+            statusText: "正在识别上下文...",
+            errorText: "",
+            advice: priorAdvice
+        ))
+
+        var ocrText = ""
+        var visionDataUrl: String? = nil
+        if let img = imageData, !img.isEmpty {
+            ocrText = await VisionOcrHelper.recognizeText(from: img)
+            visionDataUrl = VisionOcrHelper.makeVisionJpegDataUrl(from: img, maxLongEdge: 1024, quality: 0.78)
+        }
+
+        if visionDataUrl == nil && ocrText.isEmpty && cleanClip.isEmpty && cleanDraft.isEmpty && cleanHint.isEmpty {
+            store.saveSnapshot(CopilotSharedSnapshot(
+                loading: false,
+                statusText: "未采集到内容",
+                errorText: "请先轻点背面截屏，或复制对方消息 / 输入部分草稿后再点参谋",
+                advice: priorAdvice
+            ))
+            return nil
+        }
+
+        var rawContent = ""
+        var backendUsed = ""
+        var hostError = ""
+
+        // 1. Pollux Host TCP first
+        if cfg.hasValidHost {
+            store.saveSnapshot(CopilotSharedSnapshot(
+                loading: true,
+                statusText: "正在请教 Pollux Host 参谋...",
+                errorText: "",
+                advice: priorAdvice
+            ))
+            let hostMessages = buildMessages(
+                config: cfg,
+                ocrText: ocrText,
+                clipboardText: cleanClip,
+                draftText: cleanDraft,
+                userHint: cleanHint,
+                visionDataUrl: visionDataUrl,
+                includeImage: true
+            )
+            let taskId = "ios-copilot-\(UUID().uuidString.prefix(8))"
+            let hostRes = await hostClient.complete(config: cfg, messages: hostMessages, taskId: taskId)
+            if hostRes.success {
+                rawContent = hostRes.content
+                backendUsed = "Pollux Host"
+            } else {
+                hostError = hostRes.error
+            }
+        }
+
+        // 2. Direct OpenAI-compatible API fallback
+        if rawContent.isEmpty {
+            if cfg.hasValidDirectApi {
+                store.saveSnapshot(CopilotSharedSnapshot(
+                    loading: true,
+                    statusText: hostError.isEmpty
+                        ? "正在请教直连 API (\(cfg.directApiModel))..."
+                        : "Host 不可用，已切换直连 API (\(cfg.directApiModel))...",
+                    errorText: "",
+                    advice: priorAdvice
+                ))
+                let directMessages = buildMessages(
+                    config: cfg,
+                    ocrText: ocrText,
+                    clipboardText: cleanClip,
+                    draftText: cleanDraft,
+                    userHint: cleanHint,
+                    visionDataUrl: visionDataUrl,
+                    includeImage: cfg.directApiSupportsVision
+                )
+                let directRes = await directClient.complete(config: cfg, messages: directMessages)
+                if directRes.success {
+                    rawContent = directRes.content
+                    backendUsed = "直连 API (\(cfg.directApiModel))"
+                } else {
+                    let combined = hostError.isEmpty
+                        ? "直连 API 失败：\(directRes.error)"
+                        : "Host 失败（\(hostError)）；直连 API 失败：\(directRes.error)"
+                    store.saveSnapshot(CopilotSharedSnapshot(
+                        loading: false,
+                        statusText: "参谋请求失败",
+                        errorText: combined,
+                        advice: priorAdvice
+                    ))
+                    return nil
+                }
+            } else {
+                let err = hostError.isEmpty
+                    ? "尚未配置 Pollux Host 或手机直连 API，请打开 Pollux App 完成配置。"
+                    : "Pollux Host 连接失败（\(hostError)），且未开启直连 API 兜底。"
+                store.saveSnapshot(CopilotSharedSnapshot(
+                    loading: false,
+                    statusText: "无法连接模型",
+                    errorText: err,
+                    advice: priorAdvice
+                ))
+                return nil
+            }
+        }
+
+        let advice = CopilotResponseParser.parse(
+            rawContent: rawContent,
+            sourceDesc: sourceDesc,
+            backendUsed: backendUsed
+        )
+        store.saveSnapshot(CopilotSharedSnapshot(
+            loading: false,
+            statusText: "参谋完成 · \(advice.backendUsed)",
+            errorText: "",
+            advice: advice
+        ))
+        return advice
+    }
+
+    private func buildMessages(
+        config: CopilotConfig,
+        ocrText: String,
+        clipboardText: String,
+        draftText: String,
+        userHint: String,
+        visionDataUrl: String?,
+        includeImage: Bool
+    ) -> [[String: Any]] {
+        let persona = config.copilotPersona.trimmingCharacters(in: .whitespacesAndNewlines)
+        let personaLine = persona.isEmpty ? "" : "\n用户额外风格要求：\(persona)"
+
+        let systemPrompt = """
+        你是用户的 iPhone 实时「模型参谋」。你的职责是只出主意、写草稿，一切点击和发送都由用户本人操作。
+        请结合当前屏幕截图、离线 OCR 文本、剪贴板内容、输入框已有草稿和用户补充意图，输出严格 JSON（不要 markdown 代码块）：
+        {
+          "analysis": "一句话点破当前聊天/页面核心情况（<=45字）",
+          "next_step": "若当前页面需要用户执行某个操作或注意风险，给一句清晰指引；纯聊天回复场景可留空字符串",
+          "suggestions": [
+            {"label": "自然稳妥", "text": "可直接发出的回复文案"},
+            {"label": "简短利落", "text": "更简洁直接的回复文案"},
+            {"label": "高情商/缓和", "text": "更圆融或幽默的回复文案"}
+          ]
+        }
+        规则：
+        1. suggestions 提供 2 到 3 条差异明显的回复草稿，像真人在手机上打字一样自然，不要出现“好的，我来帮你”等 AI 腔。
+        2. 如果用户输入框已有 current_input_draft，优先结合该草稿进行润色或补全。
+        3. 如果当前不是聊天场景（如表单、设置、弹窗或购物页面），重点放在 next_step 操作建议上。
+        4. 绝不编造屏幕中未出现的具体金额、验证码或隐私承诺。\(personaLine)
+        """
+
+        var stateObj: [String: Any] = ["platform": "ios"]
+        if !userHint.isEmpty { stateObj["user_intent"] = userHint }
+        if !draftText.isEmpty { stateObj["current_input_draft"] = String(draftText.prefix(800)) }
+        if !clipboardText.isEmpty { stateObj["clipboard_text"] = String(clipboardText.prefix(1500)) }
+        if !ocrText.isEmpty { stateObj["ocr_text"] = String(ocrText.prefix(2400)) }
+
+        let stateJsonData = (try? JSONSerialization.data(withJSONObject: stateObj, options: [])) ?? Data()
+        let stateJsonText = String(data: stateJsonData, encoding: .utf8) ?? "{}"
+
+        let userMessage: [String: Any]
+        if includeImage, let imgUrl = visionDataUrl, !imgUrl.isEmpty {
+            userMessage = [
+                "role": "user",
+                "content": [
+                    ["type": "text", "text": stateJsonText],
+                    ["type": "image_url", "image_url": ["url": imgUrl]],
+                ],
+            ]
+        } else {
+            userMessage = [
+                "role": "user",
+                "content": stateJsonText,
+            ]
+        }
+
+        return [
+            ["role": "system", "content": systemPrompt],
+            userMessage,
+        ]
+    }
+}
