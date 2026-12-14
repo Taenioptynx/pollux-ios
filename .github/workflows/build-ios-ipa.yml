@@ -1,0 +1,81 @@
+name: Build Pollux iOS Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: |
+          if [ -f "project.yml" ]; then
+            WORKDIR="."
+          elif [ -f "iOS/project.yml" ]; then
+            WORKDIR="iOS"
+          else
+            echo "Could not find project.yml"
+            exit 1
+          fi
+          echo "WORKDIR=$WORKDIR" >> "$GITHUB_ENV"
+          cd "$WORKDIR"
+          xcodegen generate
+
+      - name: Build unsigned Release app bundle
+        run: |
+          cd "$WORKDIR"
+          xcodebuild \
+            -project Pollux.xcodeproj \
+            -scheme PolluxApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Embed ad-hoc App Group entitlements & package IPA for Sideloadly / AltStore / SideStore
+        run: |
+          cd "$WORKDIR"
+          APP_PATH="build/Build/Products/Release-iphoneos/Pollux.app"
+          EXT_PATH="$APP_PATH/PlugIns/PolluxKeyboard.appex"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Pollux.app not found at $APP_PATH"
+            find build -maxdepth 5
+            exit 1
+          fi
+          if [ ! -d "$EXT_PATH" ]; then
+            echo "PolluxKeyboard.appex not found at $EXT_PATH"
+            ls -la "$APP_PATH/PlugIns/" || true
+            exit 1
+          fi
+
+          # Ad-hoc embed entitlements so Sideloadly / AltStore / SideStore detect and remap
+          # the shared App Group (`group.com.pollux.ios.shared`) on both app & keyboard extension.
+          codesign --force --sign - --entitlements PolluxKeyboard/PolluxKeyboard.entitlements "$EXT_PATH"
+          codesign --force --sign - --entitlements PolluxApp/PolluxApp.entitlements "$APP_PATH"
+          codesign -d --entitlements :- "$APP_PATH"
+          codesign -d --entitlements :- "$EXT_PATH"
+
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          cd dist
+          zip -qry Pollux-iOS-unsigned.ipa Payload
+          ls -lh Pollux-iOS-unsigned.ipa
+
+      - name: Upload Pollux-iOS-unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pollux-iOS-unsigned-ipa
+          path: ${{ env.WORKDIR }}/dist/Pollux-iOS-unsigned.ipa
+          retention-days: 30
