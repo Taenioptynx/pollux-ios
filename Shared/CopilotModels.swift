@@ -14,6 +14,34 @@ struct CopilotConfig: Codable, Equatable {
 
     var copilotPersona: String = ""
 
+    /// Current conversation target/person for Host profile reading & archiving (empty = no target / no archive).
+    var currentTarget: String = ""
+    var recentTargets: [String] = []
+    var autoArchiveToHost: Bool = true
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hostEnabled = try c.decodeIfPresent(Bool.self, forKey: .hostEnabled) ?? true
+        hostIp = try c.decodeIfPresent(String.self, forKey: .hostIp) ?? ""
+        hostPort = try c.decodeIfPresent(Int.self, forKey: .hostPort) ?? 8766
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? "iphone"
+        directApiEnabled = try c.decodeIfPresent(Bool.self, forKey: .directApiEnabled) ?? false
+        directApiBaseUrl = try c.decodeIfPresent(String.self, forKey: .directApiBaseUrl) ?? "https://api.openai.com/v1"
+        directApiKey = try c.decodeIfPresent(String.self, forKey: .directApiKey) ?? ""
+        directApiModel = try c.decodeIfPresent(String.self, forKey: .directApiModel) ?? "gpt-4o-mini"
+        directApiSupportsVision = try c.decodeIfPresent(Bool.self, forKey: .directApiSupportsVision) ?? true
+        copilotPersona = try c.decodeIfPresent(String.self, forKey: .copilotPersona) ?? ""
+        currentTarget = try c.decodeIfPresent(String.self, forKey: .currentTarget) ?? ""
+        recentTargets = try c.decodeIfPresent([String].self, forKey: .recentTargets) ?? []
+        autoArchiveToHost = try c.decodeIfPresent(Bool.self, forKey: .autoArchiveToHost) ?? true
+    }
+
+    var trimmedCurrentTarget: String {
+        currentTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var hasValidHost: Bool {
         hostEnabled && !hostIp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (1...65535).contains(hostPort)
     }
@@ -23,6 +51,26 @@ struct CopilotConfig: Codable, Equatable {
             && !directApiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !directApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !directApiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    mutating func registerTarget(_ rawName: String) {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        var list = recentTargets.filter { $0.caseInsensitiveCompare(name) != .orderedSame }
+        list.insert(name, at: 0)
+        recentTargets = Array(list.prefix(15))
+    }
+
+    mutating func mergeKnownTargets(_ names: [String]) {
+        var merged = recentTargets
+        for raw in names {
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty { continue }
+            if !merged.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                merged.append(name)
+            }
+        }
+        recentTargets = Array(merged.prefix(20))
     }
 }
 
@@ -47,11 +95,52 @@ struct CopilotAdvice: Codable, Equatable {
     let nextStep: String
     let suggestions: [CopilotSuggestion]
     let rawPreview: String
+    let targetName: String
+    let contextSummary: String
+    var archivedToHost: Bool
+
+    init(
+        timestampMs: Int64,
+        sourceDesc: String,
+        backendUsed: String,
+        analysis: String,
+        nextStep: String,
+        suggestions: [CopilotSuggestion],
+        rawPreview: String,
+        targetName: String = "",
+        contextSummary: String = "",
+        archivedToHost: Bool = false
+    ) {
+        self.timestampMs = timestampMs
+        self.sourceDesc = sourceDesc
+        self.backendUsed = backendUsed
+        self.analysis = analysis
+        self.nextStep = nextStep
+        self.suggestions = suggestions
+        self.rawPreview = rawPreview
+        self.targetName = targetName
+        self.contextSummary = contextSummary
+        self.archivedToHost = archivedToHost
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        timestampMs = try c.decode(Int64.self, forKey: .timestampMs)
+        sourceDesc = try c.decode(String.self, forKey: .sourceDesc)
+        backendUsed = try c.decode(String.self, forKey: .backendUsed)
+        analysis = try c.decode(String.self, forKey: .analysis)
+        nextStep = try c.decode(String.self, forKey: .nextStep)
+        suggestions = try c.decode([CopilotSuggestion].self, forKey: .suggestions)
+        rawPreview = try c.decodeIfPresent(String.self, forKey: .rawPreview) ?? ""
+        targetName = try c.decodeIfPresent(String.self, forKey: .targetName) ?? ""
+        contextSummary = try c.decodeIfPresent(String.self, forKey: .contextSummary) ?? ""
+        archivedToHost = try c.decodeIfPresent(Bool.self, forKey: .archivedToHost) ?? false
+    }
 }
 
 struct CopilotSharedSnapshot: Codable, Equatable {
     var loading: Bool = false
-    var statusText: String = "参谋待命：轻点背面截屏，或在键盘点「看草稿/剪贴板」"
+    var statusText: String = "参谋待命：轻点背面截屏，或在键盘点「帮我回」"
     var errorText: String = ""
     var advice: CopilotAdvice? = nil
     var updatedAtMs: Int64 = 0
@@ -62,6 +151,8 @@ enum CopilotResponseParser {
         rawContent: String,
         sourceDesc: String,
         backendUsed: String,
+        targetName: String = "",
+        contextSummary: String = "",
         timestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) -> CopilotAdvice {
         let cleaned = stripThinkingAndFences(rawContent).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -85,7 +176,9 @@ enum CopilotResponseParser {
                 analysis: analysis,
                 nextStep: nextStep,
                 suggestions: Array(suggestions.prefix(3)),
-                rawPreview: String(cleaned.prefix(300))
+                rawPreview: String(cleaned.prefix(300)),
+                targetName: targetName,
+                contextSummary: contextSummary
             )
         }
 
@@ -119,7 +212,9 @@ enum CopilotResponseParser {
             analysis: "模型返回了纯文本建议",
             nextStep: "",
             suggestions: fallbackSuggestions,
-            rawPreview: String(cleaned.prefix(300))
+            rawPreview: String(cleaned.prefix(300)),
+            targetName: targetName,
+            contextSummary: contextSummary
         )
     }
 

@@ -2,11 +2,13 @@ import Foundation
 
 /// Human-in-the-loop Copilot Advisor Engine for iOS ("模型参谋，我来操作").
 ///
-/// Supports two trigger modes:
+/// Features:
 /// 1. Screenshot via Back Tap / Action Button Shortcut (`AppIntents`) -> Apple Vision OCR + compact JPEG
-/// 2. Text via Pollux Keyboard -> current input draft (`documentContextBeforeInput`) + clipboard
-///
-/// Dual-backend routing: Pollux Host (TCP 8766) first -> Direct OpenAI-compatible API fallback.
+/// 2. Text via Pollux Keyboard -> current input draft + clipboard
+/// 3. Target-aware Host memory integration:
+///    - Pre-reads `TargetProfileStore` from Pollux Host when `currentTarget` is set
+///    - Archives adopted replies & screen context back to Host (`memory.consolidate`)
+/// 4. Dual-backend routing: Pollux Host (TCP 8766) first -> Direct OpenAI-compatible API fallback.
 final class CopilotAdvisorEngine {
     static let shared = CopilotAdvisorEngine()
 
@@ -25,6 +27,7 @@ final class CopilotAdvisorEngine {
         sourceDesc: String = "屏幕截图"
     ) async -> CopilotAdvice? {
         let cfg = store.loadConfig()
+        let activeTarget = cfg.trimmedCurrentTarget
         let cleanHint = userHint.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanClip = clipboardText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let cleanDraft = draftText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -32,7 +35,7 @@ final class CopilotAdvisorEngine {
         let priorAdvice = store.loadSnapshot().advice
         store.saveSnapshot(CopilotSharedSnapshot(
             loading: true,
-            statusText: "正在识别上下文...",
+            statusText: activeTarget.isEmpty ? "正在识别上下文..." : "正在读取【\(activeTarget)】上下文...",
             errorText: "",
             advice: priorAdvice
         ))
@@ -54,6 +57,14 @@ final class CopilotAdvisorEngine {
             return nil
         }
 
+        // Pre-fetch Host target profile if a target is selected and Host is configured
+        var targetProfile: [String: Any]? = nil
+        if !activeTarget.isEmpty && cfg.hasValidHost {
+            targetProfile = await hostClient.fetchTargetProfile(config: cfg, target: activeTarget)
+        }
+
+        let contextSummary = buildCompactContextSummary(ocrText: ocrText, clipboardText: cleanClip, draftText: cleanDraft)
+
         var rawContent = ""
         var backendUsed = ""
         var hostError = ""
@@ -62,12 +73,16 @@ final class CopilotAdvisorEngine {
         if cfg.hasValidHost {
             store.saveSnapshot(CopilotSharedSnapshot(
                 loading: true,
-                statusText: "正在请教 Pollux Host 参谋...",
+                statusText: targetProfile != nil
+                    ? "已读档【\(activeTarget)】，正在请教 Host..."
+                    : "正在请教 Pollux Host 参谋...",
                 errorText: "",
                 advice: priorAdvice
             ))
             let hostMessages = buildMessages(
                 config: cfg,
+                targetName: activeTarget,
+                targetProfile: targetProfile,
                 ocrText: ocrText,
                 clipboardText: cleanClip,
                 draftText: cleanDraft,
@@ -79,7 +94,7 @@ final class CopilotAdvisorEngine {
             let hostRes = await hostClient.complete(config: cfg, messages: hostMessages, taskId: taskId)
             if hostRes.success {
                 rawContent = hostRes.content
-                backendUsed = "Pollux Host"
+                backendUsed = targetProfile != nil ? "Host(已读档)" : "Pollux Host"
             } else {
                 hostError = hostRes.error
             }
@@ -98,6 +113,8 @@ final class CopilotAdvisorEngine {
                 ))
                 let directMessages = buildMessages(
                     config: cfg,
+                    targetName: activeTarget,
+                    targetProfile: targetProfile,
                     ocrText: ocrText,
                     clipboardText: cleanClip,
                     draftText: cleanDraft,
@@ -138,19 +155,90 @@ final class CopilotAdvisorEngine {
         let advice = CopilotResponseParser.parse(
             rawContent: rawContent,
             sourceDesc: sourceDesc,
-            backendUsed: backendUsed
+            backendUsed: backendUsed,
+            targetName: activeTarget,
+            contextSummary: contextSummary
         )
+        let targetBadge = activeTarget.isEmpty ? "" : " · 🎯\(activeTarget)"
         store.saveSnapshot(CopilotSharedSnapshot(
             loading: false,
-            statusText: "参谋完成 · \(advice.backendUsed)",
+            statusText: "参谋完成 · \(advice.backendUsed)\(targetBadge)",
             errorText: "",
             advice: advice
         ))
         return advice
     }
 
+    /// Archives an adopted reply (or user-typed draft) together with the latest screen/clipboard context
+    /// into Host's `TargetProfileStore` via `memory.consolidate`.
+    @discardableResult
+    func archiveAdoptedReply(
+        selectedText: String,
+        explicitTarget: String? = nil,
+        extraContext: String = ""
+    ) async -> (Bool, String) {
+        let cfg = store.loadConfig()
+        var snapshot = store.loadSnapshot()
+        let target = (explicitTarget ?? cfg.trimmedCurrentTarget).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else {
+            return (false, "未设置当前应对目标，已跳过留档")
+        }
+        guard cfg.hasValidHost else {
+            return (false, "未配置 Pollux Host，无法远程留档")
+        }
+
+        let contextSnippet = extraContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (snapshot.advice?.contextSummary ?? "")
+            : extraContext
+        let analysis = snapshot.advice?.analysis ?? ""
+
+        let (ok, msg) = await hostClient.archiveTurn(
+            config: cfg,
+            target: target,
+            contextSnippet: contextSnippet,
+            selectedReply: selectedText,
+            analysis: analysis
+        )
+
+        if ok {
+            if var updatedAdvice = snapshot.advice {
+                updatedAdvice.archivedToHost = true
+                snapshot.advice = updatedAdvice
+            }
+            snapshot.statusText = "已归档到 Host · 🎯\(target)"
+            store.saveSnapshot(snapshot)
+        }
+        return (ok, msg)
+    }
+
+    /// Pulls known target names from Host's `TargetProfileStore` and merges them into local quick-switch list.
+    func syncTargetsFromHost() async -> (Bool, [String], String) {
+        var cfg = store.loadConfig()
+        let (ok, names, err) = await hostClient.listTargetProfiles(config: cfg)
+        if ok && !names.isEmpty {
+            cfg.mergeKnownTargets(names)
+            store.saveConfig(cfg)
+        }
+        return (ok, names, err)
+    }
+
+    private func buildCompactContextSummary(ocrText: String, clipboardText: String, draftText: String) -> String {
+        var parts: [String] = []
+        if !ocrText.isEmpty {
+            parts.append(String(ocrText.prefix(700)))
+        } else if !clipboardText.isEmpty {
+            parts.append(String(clipboardText.prefix(700)))
+        }
+        if !draftText.isEmpty {
+            parts.append("用户原草稿：\(String(draftText.prefix(200)))")
+        }
+        return parts.joined(separator: "\n")
+    }
+
     private func buildMessages(
         config: CopilotConfig,
+        targetName: String,
+        targetProfile: [String: Any]?,
         ocrText: String,
         clipboardText: String,
         draftText: String,
@@ -160,10 +248,13 @@ final class CopilotAdvisorEngine {
     ) -> [[String: Any]] {
         let persona = config.copilotPersona.trimmingCharacters(in: .whitespacesAndNewlines)
         let personaLine = persona.isEmpty ? "" : "\n用户额外风格要求：\(persona)"
+        let targetLine = targetName.isEmpty
+            ? ""
+            : "\n当前应对目标：「\(targetName)」。如输入中包含 target_profile（历史档案/偏好/人设策略/未完事项），请严格贴合该目标的关系定位与历史记忆给出建议。"
 
         let systemPrompt = """
         你是用户的 iPhone 实时「模型参谋」。你的职责是只出主意、写草稿，一切点击和发送都由用户本人操作。
-        请结合当前屏幕截图、离线 OCR 文本、剪贴板内容、输入框已有草稿和用户补充意图，输出严格 JSON（不要 markdown 代码块）：
+        请结合当前屏幕截图、离线 OCR 文本、剪贴板内容、输入框已有草稿、目标历史档案和用户补充意图，输出严格 JSON（不要 markdown 代码块）：
         {
           "analysis": "一句话点破当前聊天/页面核心情况（<=45字）",
           "next_step": "若当前页面需要用户执行某个操作或注意风险，给一句清晰指引；纯聊天回复场景可留空字符串",
@@ -177,10 +268,12 @@ final class CopilotAdvisorEngine {
         1. suggestions 提供 2 到 3 条差异明显的回复草稿，像真人在手机上打字一样自然，不要出现“好的，我来帮你”等 AI 腔。
         2. 如果用户输入框已有 current_input_draft，优先结合该草稿进行润色或补全。
         3. 如果当前不是聊天场景（如表单、设置、弹窗或购物页面），重点放在 next_step 操作建议上。
-        4. 绝不编造屏幕中未出现的具体金额、验证码或隐私承诺。\(personaLine)
+        4. 绝不编造屏幕或历史档案中未出现的具体金额、验证码或隐私承诺。\(targetLine)\(personaLine)
         """
 
         var stateObj: [String: Any] = ["platform": "ios"]
+        if !targetName.isEmpty { stateObj["current_target"] = targetName }
+        if let prof = targetProfile, !prof.isEmpty { stateObj["target_profile"] = prof }
         if !userHint.isEmpty { stateObj["user_intent"] = userHint }
         if !draftText.isEmpty { stateObj["current_input_draft"] = String(draftText.prefix(800)) }
         if !clipboardText.isEmpty { stateObj["clipboard_text"] = String(clipboardText.prefix(1500)) }

@@ -1,17 +1,20 @@
 import UIKit
 
-/// Lightweight UIKit Keyboard Extension for Pollux iOS ("模型参谋 · 零剪贴板直填").
+/// Lightweight UIKit Keyboard Extension for Pollux iOS ("模型参谋 · 零剪贴板直填 · Host 目标留档").
 ///
 /// - Displays live advice synced from Back Tap / Action Button screenshots via App Group + Darwin notifications.
-/// - Also supports one-tap on-keyboard advice from current input draft + clipboard.
+/// - One-tap target switcher right in the keyboard toolbar (`🎯 王经理` / `🎯 不留档`) synced with Main App & Host.
 /// - Tapping a suggestion calls `textDocumentProxy.insertText(...)` directly — NEVER auto-sends.
+/// - Optionally auto-archives the adopted reply + screen context back to Pollux Host `TargetProfileStore`.
 final class KeyboardViewController: UIInputViewController {
+    private let targetButton = UIButton(type: .system)
     private let statusLabel = UILabel()
     private let metaLabel = UILabel()
     private let fullAccessBanner = UILabel()
     private let cardsStack = UIStackView()
     private let cardsScroll = UIScrollView()
     private let adviseButton = UIButton(type: .system)
+    private let archiveButton = UIButton(type: .system)
 
     private var suggestionActions: [Int: CopilotSuggestion] = [:]
     private var isObservingDarwin = false
@@ -41,8 +44,8 @@ final class KeyboardViewController: UIInputViewController {
         guard let root = self.view else { return }
         root.backgroundColor = UIColor(red: 0.082, green: 0.094, blue: 0.129, alpha: 1.0) // #151821
 
-        // Pin a comfortable height (~255pt) so chat messages above stay clearly visible.
-        let heightConstraint = root.heightAnchor.constraint(equalToConstant: 255)
+        // Pin a comfortable height (~260pt) so chat messages above stay clearly visible.
+        let heightConstraint = root.heightAnchor.constraint(equalToConstant: 260)
         heightConstraint.priority = .defaultHigh
         heightConstraint.isActive = true
 
@@ -59,45 +62,65 @@ final class KeyboardViewController: UIInputViewController {
             mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
         ])
 
-        // 1. Top Toolbar: [🌐 切键盘] [Status] [读剪贴板/草稿] [清空] [刷新]
+        // 1. Top Toolbar: [🌐] [🎯 目标切换] [Status] [帮我回] [留档] [清空]
         let topBar = UIStackView()
         topBar.axis = .horizontal
         topBar.alignment = .center
-        topBar.spacing = 6
+        topBar.spacing = 5
 
-        let globeBtn = makeToolbarButton(title: "🌐 切键盘", bg: UIColor(white: 0.22, alpha: 1))
+        let globeBtn = makeToolbarButton(title: "🌐", bg: UIColor(white: 0.22, alpha: 1))
         globeBtn.addTarget(self, action: #selector(handleSwitchKeyboard), for: .touchUpInside)
 
-        statusLabel.text = "Pollux 参谋直填"
-        statusLabel.font = .boldSystemFont(ofSize: 12)
-        statusLabel.textColor = .white
+        targetButton.setTitle("🎯未设目标", for: .normal)
+        targetButton.titleLabel?.font = .boldSystemFont(ofSize: 11)
+        targetButton.setTitleColor(UIColor(red: 0.78, green: 0.82, blue: 1.0, alpha: 1), for: .normal)
+        targetButton.backgroundColor = UIColor(red: 0.17, green: 0.20, blue: 0.34, alpha: 1)
+        targetButton.layer.cornerRadius = 7
+        targetButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
+        targetButton.setContentHuggingPriority(.required, for: .horizontal)
+        targetButton.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        targetButton.addTarget(self, action: #selector(handleCycleTarget), for: .touchUpInside)
+
+        statusLabel.text = "参谋直填"
+        statusLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        statusLabel.textColor = UIColor(white: 0.85, alpha: 1)
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         adviseButton.setTitle("帮我回", for: .normal)
-        adviseButton.titleLabel?.font = .boldSystemFont(ofSize: 11.5)
+        adviseButton.titleLabel?.font = .boldSystemFont(ofSize: 11)
         adviseButton.setTitleColor(.white, for: .normal)
         adviseButton.backgroundColor = UIColor(red: 0.31, green: 0.275, blue: 0.898, alpha: 1.0) // #4F46E5
         adviseButton.layer.cornerRadius = 7
-        adviseButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 9, bottom: 5, right: 9)
+        adviseButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
+        adviseButton.setContentHuggingPriority(.required, for: .horizontal)
+        adviseButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         adviseButton.addTarget(self, action: #selector(handleQuickAdvise), for: .touchUpInside)
+
+        archiveButton.setTitle("留档", for: .normal)
+        archiveButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+        archiveButton.setTitleColor(UIColor(red: 0.65, green: 0.95, blue: 0.82, alpha: 1), for: .normal)
+        archiveButton.backgroundColor = UIColor(red: 0.12, green: 0.24, blue: 0.20, alpha: 1)
+        archiveButton.layer.cornerRadius = 7
+        archiveButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
+        archiveButton.setContentHuggingPriority(.required, for: .horizontal)
+        archiveButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        archiveButton.addTarget(self, action: #selector(handleManualArchiveDraft), for: .touchUpInside)
 
         let clearBtn = makeToolbarButton(title: "清空", bg: UIColor(red: 0.18, green: 0.20, blue: 0.27, alpha: 1))
         clearBtn.addTarget(self, action: #selector(handleClearDraft), for: .touchUpInside)
 
-        let refreshBtn = makeToolbarButton(title: "刷新", bg: UIColor(red: 0.18, green: 0.20, blue: 0.27, alpha: 1))
-        refreshBtn.addTarget(self, action: #selector(handleManualRefresh), for: .touchUpInside)
-
         topBar.addArrangedSubview(globeBtn)
+        topBar.addArrangedSubview(targetButton)
         topBar.addArrangedSubview(statusLabel)
         topBar.addArrangedSubview(adviseButton)
+        topBar.addArrangedSubview(archiveButton)
         topBar.addArrangedSubview(clearBtn)
-        topBar.addArrangedSubview(refreshBtn)
         mainStack.addArrangedSubview(topBar)
 
         // 2. Full Access warning banner (hidden when granted)
-        fullAccessBanner.text = "请到 设置→键盘→Pollux 开启「允许完全访问」，以接收背面截屏参谋并联网生成回复"
+        fullAccessBanner.text = "请到 设置→键盘→Pollux 开启「允许完全访问」，以同步背面截屏参谋并联网留档"
         fullAccessBanner.font = .systemFont(ofSize: 11)
         fullAccessBanner.textColor = UIColor(red: 0.99, green: 0.90, blue: 0.54, alpha: 1)
         fullAccessBanner.backgroundColor = UIColor(red: 0.28, green: 0.21, blue: 0.08, alpha: 1)
@@ -201,8 +224,53 @@ final class KeyboardViewController: UIInputViewController {
         advanceToNextInputMode()
     }
 
-    @objc private func handleManualRefresh() {
-        refreshFromStore()
+    /// Cycles active target through `["(不留档)"] + recentTargets` right inside the keyboard.
+    @objc private func handleCycleTarget() {
+        var cfg = PolluxSharedStore.shared.loadConfig()
+        let options = [""] + cfg.recentTargets
+        guard options.count > 1 else {
+            statusLabel.text = "请在 Pollux App 添加目标"
+            return
+        }
+        let current = cfg.trimmedCurrentTarget
+        let idx = options.firstIndex(where: { $0.caseInsensitiveCompare(current) == .orderedSame }) ?? 0
+        let nextTarget = options[(idx + 1) % options.count]
+        cfg.currentTarget = nextTarget
+        PolluxSharedStore.shared.saveConfig(cfg)
+        refreshTargetButton(cfg)
+        statusLabel.text = nextTarget.isEmpty ? "已切为不留档" : "目标已切：\(nextTarget)"
+    }
+
+    @objc private func handleManualArchiveDraft() {
+        guard self.hasFullAccess else {
+            updateFullAccessBanner()
+            statusLabel.text = "需要「允许完全访问」"
+            return
+        }
+        let cfg = PolluxSharedStore.shared.loadConfig()
+        guard !cfg.trimmedCurrentTarget.isEmpty else {
+            statusLabel.text = "请先点🎯设置目标"
+            return
+        }
+        let draft = (textDocumentProxy.documentContextBeforeInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let clip = (UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let textToSave = draft.isEmpty ? clip : draft
+        guard !textToSave.isEmpty else {
+            statusLabel.text = "输入框与剪贴板为空"
+            return
+        }
+        archiveButton.isEnabled = false
+        statusLabel.text = "正在留档到 Host..."
+        Task {
+            let (ok, msg) = await CopilotAdvisorEngine.shared.archiveAdoptedReply(
+                selectedText: textToSave,
+                extraContext: draft.isEmpty ? "" : clip
+            )
+            await MainActor.run {
+                self.archiveButton.isEnabled = true
+                self.statusLabel.text = ok ? msg : "留档失败：\(msg)"
+            }
+        }
     }
 
     @objc private func handleClearDraft() {
@@ -249,7 +317,24 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    private func refreshTargetButton(_ cfg: CopilotConfig) {
+        let target = cfg.trimmedCurrentTarget
+        if target.isEmpty {
+            targetButton.setTitle("🎯不留档", for: .normal)
+            targetButton.setTitleColor(UIColor(white: 0.72, alpha: 1), for: .normal)
+            targetButton.backgroundColor = UIColor(white: 0.20, alpha: 1)
+        } else {
+            let short = target.count > 5 ? String(target.prefix(5)) + "…" : target
+            targetButton.setTitle("🎯\(short)", for: .normal)
+            targetButton.setTitleColor(UIColor(red: 0.80, green: 0.85, blue: 1.0, alpha: 1), for: .normal)
+            targetButton.backgroundColor = UIColor(red: 0.20, green: 0.24, blue: 0.45, alpha: 1)
+        }
+    }
+
     func refreshFromStore() {
+        let cfg = PolluxSharedStore.shared.loadConfig()
+        refreshTargetButton(cfg)
+
         let snapshot = PolluxSharedStore.shared.loadSnapshot()
         adviseButton.isEnabled = !snapshot.loading
         adviseButton.setTitle(snapshot.loading ? "分析中" : "帮我回", for: .normal)
@@ -257,9 +342,9 @@ final class KeyboardViewController: UIInputViewController {
         if snapshot.loading {
             statusLabel.text = snapshot.statusText
         } else if let advice = snapshot.advice {
-            statusLabel.text = "参谋 · \(advice.backendUsed)"
+            statusLabel.text = advice.archivedToHost ? "✓已留档 · \(advice.backendUsed)" : advice.backendUsed
         } else {
-            statusLabel.text = "Pollux 参谋直填"
+            statusLabel.text = "参谋待命"
         }
 
         if !snapshot.errorText.isEmpty {
@@ -280,7 +365,7 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             metaLabel.isHidden = false
             metaLabel.textColor = UIColor(white: 0.68, alpha: 1)
-            metaLabel.text = "敲两下背面截屏看屏，或复制对方消息后点「帮我回」"
+            metaLabel.text = "点🎯切目标；敲背面截屏或复制消息后点「帮我回」"
         }
 
         // Rebuild suggestion cards
@@ -358,18 +443,38 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func handleCardTapped(_ recognizer: UITapGestureRecognizer) {
         guard let idx = recognizer.view?.tag, let item = suggestionActions[idx] else { return }
-        textDocumentProxy.insertText(item.text)
+        adoptSuggestion(item, clearFirst: false)
     }
 
     @objc private func handleInsertSuggestion(_ sender: UIButton) {
         guard let item = suggestionActions[sender.tag] else { return }
-        textDocumentProxy.insertText(item.text)
+        adoptSuggestion(item, clearFirst: false)
     }
 
     @objc private func handleReplaceSuggestion(_ sender: UIButton) {
         guard let item = suggestionActions[sender.tag] else { return }
-        handleClearDraft()
+        adoptSuggestion(item, clearFirst: true)
+    }
+
+    /// Inserts draft directly into the target input box (NEVER auto-sends), and if auto-archive is on
+    /// with an active target + Host, archives the turn back to Host in the background.
+    private func adoptSuggestion(_ item: CopilotSuggestion, clearFirst: Bool) {
+        if clearFirst {
+            handleClearDraft()
+        }
         textDocumentProxy.insertText(item.text)
+
+        let cfg = PolluxSharedStore.shared.loadConfig()
+        if self.hasFullAccess && cfg.autoArchiveToHost && cfg.hasValidHost && !cfg.trimmedCurrentTarget.isEmpty {
+            Task {
+                let (ok, msg) = await CopilotAdvisorEngine.shared.archiveAdoptedReply(selectedText: item.text)
+                if ok {
+                    await MainActor.run {
+                        self.statusLabel.text = msg
+                    }
+                }
+            }
+        }
     }
 
     private func makeToolbarButton(title: String, bg: UIColor) -> UIButton {
@@ -379,7 +484,7 @@ final class KeyboardViewController: UIInputViewController {
         btn.setTitleColor(.white, for: .normal)
         btn.backgroundColor = bg
         btn.layer.cornerRadius = 7
-        btn.contentEdgeInsets = UIEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
+        btn.contentEdgeInsets = UIEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
         btn.setContentHuggingPriority(.required, for: .horizontal)
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         return btn
