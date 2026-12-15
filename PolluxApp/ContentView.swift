@@ -4,6 +4,7 @@ import UIKit
 import UserNotifications
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var config: CopilotConfig = PolluxSharedStore.shared.loadConfig()
     @State private var snapshot: CopilotSharedSnapshot = PolluxSharedStore.shared.loadSnapshot()
     @State private var hostPortText: String = String(PolluxSharedStore.shared.loadConfig().hostPort)
@@ -325,10 +326,37 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Pollux 参谋")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("刷新") {
+                        refreshFromStoreAndHost()
+                    }
+                }
+            }
             .onAppear {
-                config = PolluxSharedStore.shared.loadConfig()
-                hostPortText = String(config.hostPort)
-                snapshot = PolluxSharedStore.shared.loadSnapshot()
+                refreshFromStoreAndHost()
+            }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase == .active {
+                    refreshFromStoreAndHost()
+                }
+            }
+        }
+    }
+
+    private func refreshFromStoreAndHost() {
+        config = PolluxSharedStore.shared.loadConfig()
+        hostPortText = String(config.hostPort)
+        snapshot = PolluxSharedStore.shared.loadSnapshot()
+        if config.hasValidHost {
+            Task {
+                let ok = await CopilotAdvisorEngine.shared.pullLatestStateFromHost()
+                if ok {
+                    await MainActor.run {
+                        config = PolluxSharedStore.shared.loadConfig()
+                        snapshot = PolluxSharedStore.shared.loadSnapshot()
+                    }
+                }
             }
         }
     }

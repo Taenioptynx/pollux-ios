@@ -27,7 +27,7 @@ final class HostTcpCopilotClient {
         let params: [String: Any] = [
             "messages": messages,
             "response_format": ["type": "json_object"],
-            "max_tokens": 1200,
+            "max_tokens": 4096,
             "temperature": 0.5,
             "timeout_seconds": Int(max(15, min(115, timeoutSeconds - 5))),
         ]
