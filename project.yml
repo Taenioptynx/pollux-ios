@@ -22,15 +22,16 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: PolluxApp
+        excludes:
+          - Info.plist
+          - PolluxApp.entitlements
       - path: Shared
-    info:
-      path: PolluxApp/Info.plist
-    entitlements:
-      path: PolluxApp/PolluxApp.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pollux.ios
         PRODUCT_NAME: Pollux
+        INFOPLIST_FILE: PolluxApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PolluxApp/PolluxApp.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: "NO"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
@@ -44,15 +45,16 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: PolluxKeyboard
+        excludes:
+          - Info.plist
+          - PolluxKeyboard.entitlements
       - path: Shared
-    info:
-      path: PolluxKeyboard/Info.plist
-    entitlements:
-      path: PolluxKeyboard/PolluxKeyboard.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pollux.ios.keyboard
         PRODUCT_NAME: PolluxKeyboard
+        INFOPLIST_FILE: PolluxKeyboard/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PolluxKeyboard/PolluxKeyboard.entitlements
         APPLICATION_EXTENSION_API_ONLY: "YES"
         GENERATE_INFOPLIST_FILE: "NO"
         SKIP_INSTALL: "YES"
