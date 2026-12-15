@@ -33,18 +33,19 @@ final class CopilotAdvisorEngine {
         let cleanDraft = draftText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         let priorAdvice = store.loadSnapshot().advice
-        store.saveSnapshot(CopilotSharedSnapshot(
+        let loadingSnap = CopilotSharedSnapshot(
             loading: true,
             statusText: activeTarget.isEmpty ? "正在识别上下文..." : "正在读取【\(activeTarget)】上下文...",
             errorText: "",
             advice: priorAdvice
-        ))
+        )
+        store.saveSnapshot(loadingSnap)
 
         var ocrText = ""
         var visionDataUrl: String? = nil
         if let img = imageData, !img.isEmpty {
             ocrText = await VisionOcrHelper.recognizeText(from: img)
-            visionDataUrl = VisionOcrHelper.makeVisionJpegDataUrl(from: img, maxLongEdge: 1024, quality: 0.78)
+            visionDataUrl = VisionOcrHelper.makeVisionJpegDataUrl(from: img, maxLongEdge: 768, quality: 0.75)
         }
 
         if visionDataUrl == nil && ocrText.isEmpty && cleanClip.isEmpty && cleanDraft.isEmpty && cleanHint.isEmpty {
@@ -71,14 +72,21 @@ final class CopilotAdvisorEngine {
 
         // 1. Pollux Host TCP first
         if cfg.hasValidHost {
-            store.saveSnapshot(CopilotSharedSnapshot(
+            let thinkingSnap = CopilotSharedSnapshot(
                 loading: true,
                 statusText: targetProfile != nil
                     ? "已读档【\(activeTarget)】，正在请教 Host..."
-                    : "正在请教 Pollux Host 参谋...",
+                    : (cfg.hostSupportsVision ? "正在请教 Pollux Host（识图）..." : "正在请教 Pollux Host（极速OCR）..."),
                 errorText: "",
                 advice: priorAdvice
-            ))
+            )
+            store.saveSnapshot(thinkingSnap)
+            await hostClient.pushCopilotState(
+                config: cfg,
+                snapshot: thinkingSnap,
+                currentTarget: activeTarget,
+                recentTargets: cfg.recentTargets
+            )
             let hostMessages = buildMessages(
                 config: cfg,
                 targetName: activeTarget,
@@ -88,7 +96,7 @@ final class CopilotAdvisorEngine {
                 draftText: cleanDraft,
                 userHint: cleanHint,
                 visionDataUrl: visionDataUrl,
-                includeImage: true
+                includeImage: cfg.hostSupportsVision
             )
             let taskId = "ios-copilot-\(UUID().uuidString.prefix(8))"
             let hostRes = await hostClient.complete(config: cfg, messages: hostMessages, taskId: taskId)
@@ -130,24 +138,28 @@ final class CopilotAdvisorEngine {
                     let combined = hostError.isEmpty
                         ? "直连 API 失败：\(directRes.error)"
                         : "Host 失败（\(hostError)）；直连 API 失败：\(directRes.error)"
-                    store.saveSnapshot(CopilotSharedSnapshot(
+                    let errSnap = CopilotSharedSnapshot(
                         loading: false,
                         statusText: "参谋请求失败",
                         errorText: combined,
                         advice: priorAdvice
-                    ))
+                    )
+                    store.saveSnapshot(errSnap)
+                    await hostClient.pushCopilotState(config: cfg, snapshot: errSnap, currentTarget: nil, recentTargets: nil)
                     return nil
                 }
             } else {
                 let err = hostError.isEmpty
                     ? "尚未配置 Pollux Host 或手机直连 API，请打开 Pollux App 完成配置。"
                     : "Pollux Host 连接失败（\(hostError)），且未开启直连 API 兜底。"
-                store.saveSnapshot(CopilotSharedSnapshot(
+                let errSnap = CopilotSharedSnapshot(
                     loading: false,
                     statusText: "无法连接模型",
                     errorText: err,
                     advice: priorAdvice
-                ))
+                )
+                store.saveSnapshot(errSnap)
+                await hostClient.pushCopilotState(config: cfg, snapshot: errSnap, currentTarget: nil, recentTargets: nil)
                 return nil
             }
         }
@@ -160,12 +172,22 @@ final class CopilotAdvisorEngine {
             contextSummary: contextSummary
         )
         let targetBadge = activeTarget.isEmpty ? "" : " · 🎯\(activeTarget)"
-        store.saveSnapshot(CopilotSharedSnapshot(
+        let finalSnap = CopilotSharedSnapshot(
             loading: false,
             statusText: "参谋完成 · \(advice.backendUsed)\(targetBadge)",
             errorText: "",
-            advice: advice
-        ))
+            advice: advice,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        store.saveSnapshot(finalSnap)
+        if cfg.hasValidHost {
+            await hostClient.pushCopilotState(
+                config: cfg,
+                snapshot: finalSnap,
+                currentTarget: activeTarget,
+                recentTargets: cfg.recentTargets
+            )
+        }
         return advice
     }
 
@@ -206,9 +228,55 @@ final class CopilotAdvisorEngine {
                 snapshot.advice = updatedAdvice
             }
             snapshot.statusText = "已归档到 Host · 🎯\(target)"
+            snapshot.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             store.saveSnapshot(snapshot)
+            await hostClient.pushCopilotState(config: cfg, snapshot: snapshot, currentTarget: target, recentTargets: cfg.recentTargets)
         }
         return (ok, msg)
+    }
+
+    /// Pushes current target & recent target list to Host so Keyboard & App stay synced even without App Groups.
+    func pushConfigStateToHost() async {
+        let cfg = store.loadConfig()
+        guard cfg.hasValidHost else { return }
+        await hostClient.pushCopilotState(
+            config: cfg,
+            snapshot: nil,
+            currentTarget: cfg.trimmedCurrentTarget,
+            recentTargets: cfg.recentTargets
+        )
+    }
+
+    /// Pulls latest Back-Tap advice & target state from Pollux Host (bypasses free Apple ID App Group limits!).
+    @discardableResult
+    func pullLatestStateFromHost() async -> Bool {
+        var cfg = store.loadConfig()
+        guard cfg.hasValidHost else { return false }
+        let (ok, remoteSnap, remoteTarget, remoteRecents) = await hostClient.pullCopilotState(config: cfg)
+        guard ok else { return false }
+
+        var cfgChanged = false
+        if !remoteRecents.isEmpty {
+            let before = cfg.recentTargets
+            cfg.mergeKnownTargets(remoteRecents)
+            if cfg.recentTargets != before { cfgChanged = true }
+        }
+        if let rt = remoteTarget, rt != cfg.trimmedCurrentTarget {
+            cfg.currentTarget = rt
+            if !rt.isEmpty { cfg.registerTarget(rt) }
+            cfgChanged = true
+        }
+        if cfgChanged {
+            store.saveConfig(cfg)
+        }
+
+        if let snap = remoteSnap {
+            let localSnap = store.loadSnapshot()
+            if snap.updatedAtMs >= localSnap.updatedAtMs || (localSnap.advice == nil && snap.advice != nil) {
+                store.saveSnapshot(snap)
+            }
+        }
+        return true
     }
 
     /// Pulls known target names from Host's `TargetProfileStore` and merges them into local quick-switch list.

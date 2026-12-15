@@ -11,6 +11,7 @@ final class KeyboardViewController: UIInputViewController {
     private let statusLabel = UILabel()
     private let metaLabel = UILabel()
     private let fullAccessBanner = UILabel()
+    private let importConfigButton = UIButton(type: .system)
     private let cardsStack = UIStackView()
     private let cardsScroll = UIScrollView()
     private let adviseButton = UIButton(type: .system)
@@ -30,6 +31,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         updateFullAccessBanner()
         refreshFromStore()
+        pullFromHostIfPossible()
     }
 
     deinit {
@@ -111,11 +113,15 @@ final class KeyboardViewController: UIInputViewController {
         let clearBtn = makeToolbarButton(title: "清空", bg: UIColor(red: 0.18, green: 0.20, blue: 0.27, alpha: 1))
         clearBtn.addTarget(self, action: #selector(handleClearDraft), for: .touchUpInside)
 
+        let syncBtn = makeToolbarButton(title: "同步", bg: UIColor(red: 0.18, green: 0.20, blue: 0.27, alpha: 1))
+        syncBtn.addTarget(self, action: #selector(handleManualSyncFromHost), for: .touchUpInside)
+
         topBar.addArrangedSubview(globeBtn)
         topBar.addArrangedSubview(targetButton)
         topBar.addArrangedSubview(statusLabel)
         topBar.addArrangedSubview(adviseButton)
         topBar.addArrangedSubview(archiveButton)
+        topBar.addArrangedSubview(syncBtn)
         topBar.addArrangedSubview(clearBtn)
         mainStack.addArrangedSubview(topBar)
 
@@ -130,6 +136,19 @@ final class KeyboardViewController: UIInputViewController {
         fullAccessBanner.textAlignment = .center
         fullAccessBanner.isHidden = true
         mainStack.addArrangedSubview(fullAccessBanner)
+
+        // 2b. One-tap config import button (for free Apple ID without App Group container)
+        importConfigButton.setTitle("📥 点此从剪贴板导入 Pollux 配置（主 App 点「复制配置码」后点此一次）", for: .normal)
+        importConfigButton.titleLabel?.font = .boldSystemFont(ofSize: 11)
+        importConfigButton.titleLabel?.numberOfLines = 2
+        importConfigButton.titleLabel?.textAlignment = .center
+        importConfigButton.setTitleColor(.white, for: .normal)
+        importConfigButton.backgroundColor = UIColor(red: 0.31, green: 0.275, blue: 0.898, alpha: 1.0)
+        importConfigButton.layer.cornerRadius = 7
+        importConfigButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        importConfigButton.isHidden = true
+        importConfigButton.addTarget(self, action: #selector(handleImportConfigFromClipboard), for: .touchUpInside)
+        mainStack.addArrangedSubview(importConfigButton)
 
         // 3. Quick-intent chips row
         let chipsScroll = UIScrollView()
@@ -239,6 +258,58 @@ final class KeyboardViewController: UIInputViewController {
         PolluxSharedStore.shared.saveConfig(cfg)
         refreshTargetButton(cfg)
         statusLabel.text = nextTarget.isEmpty ? "已切为不留档" : "目标已切：\(nextTarget)"
+        if self.hasFullAccess && cfg.hasValidHost {
+            Task {
+                await CopilotAdvisorEngine.shared.pushConfigStateToHost()
+            }
+        }
+    }
+
+    @objc private func handleImportConfigFromClipboard() {
+        guard self.hasFullAccess else {
+            updateFullAccessBanner()
+            statusLabel.text = "请先开启「允许完全访问」"
+            return
+        }
+        let raw = UIPasteboard.general.string ?? ""
+        guard let imported = CopilotConfig.importSyncCode(raw) else {
+            statusLabel.text = "剪贴板无配置码，请先在主 App 点「复制配置码」"
+            return
+        }
+        PolluxSharedStore.shared.saveConfig(imported)
+        refreshFromStore()
+        statusLabel.text = "配置导入成功！正在同步 Host..."
+        pullFromHostIfPossible()
+    }
+
+    @objc private func handleManualSyncFromHost() {
+        guard self.hasFullAccess else {
+            updateFullAccessBanner()
+            return
+        }
+        // Also allow one-tap import via Sync button if user just copied a new config code!
+        let clip = UIPasteboard.general.string ?? ""
+        if let imported = CopilotConfig.importSyncCode(clip) {
+            PolluxSharedStore.shared.saveConfig(imported)
+            refreshFromStore()
+        }
+        statusLabel.text = "正在从 Host 同步..."
+        pullFromHostIfPossible(showFeedbackOnFail: true)
+    }
+
+    private func pullFromHostIfPossible(showFeedbackOnFail: Bool = false) {
+        guard self.hasFullAccess else { return }
+        let cfg = PolluxSharedStore.shared.loadConfig()
+        guard cfg.hasValidHost else { return }
+        Task {
+            let ok = await CopilotAdvisorEngine.shared.pullLatestStateFromHost()
+            await MainActor.run {
+                self.refreshFromStore()
+                if !ok && showFeedbackOnFail {
+                    self.statusLabel.text = "暂未连上 Host（请检查 Wi-Fi）"
+                }
+            }
+        }
     }
 
     @objc private func handleManualArchiveDraft() {
@@ -334,6 +405,8 @@ final class KeyboardViewController: UIInputViewController {
     func refreshFromStore() {
         let cfg = PolluxSharedStore.shared.loadConfig()
         refreshTargetButton(cfg)
+        let needsConfigImport = !cfg.hasValidHost && !cfg.hasValidDirectApi
+        importConfigButton.isHidden = !needsConfigImport
 
         let snapshot = PolluxSharedStore.shared.loadSnapshot()
         adviseButton.isEnabled = !snapshot.loading

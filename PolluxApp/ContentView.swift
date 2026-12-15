@@ -35,7 +35,18 @@ struct ContentView: View {
                         "当前应对目标",
                         value: config.trimmedCurrentTarget.isEmpty ? "未指定（不留档）" : "🎯 \(config.trimmedCurrentTarget)"
                     )
-                    LabeledContent("共享容器", value: PolluxSharedStore.shared.isUsingSharedContainer ? "已就绪" : "降级本地")
+                    LabeledContent("共享容器", value: PolluxSharedStore.shared.isUsingSharedContainer ? "已就绪" : "Host 中转同步")
+                    if !PolluxSharedStore.shared.isUsingSharedContainer {
+                        Button {
+                            copySyncCodeToKeyboard()
+                        } label: {
+                            Label("复制配置码给键盘（免费账号只需同步 1 次）", systemImage: "doc.on.doc")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.indigo)
+                        .controlSize(.small)
+                    }
                     Text("App Group: \(PolluxSharedStore.shared.resolvedAppGroupId)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -169,6 +180,7 @@ struct ContentView: View {
                         TextField("设备 ID（默认 iphone）", text: $config.deviceId)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                        Toggle("向 Host 发送压缩截图（关闭则仅发离线 OCR，本地模型极速 2–4 秒）", isOn: $config.hostSupportsVision)
                     }
                 }
 
@@ -198,11 +210,19 @@ struct ContentView: View {
                         }
                         saveConfig()
                     } label: {
-                        Text("保存配置并同步到 Pollux 键盘")
+                        Text("保存配置并同步到 Host")
                             .frame(maxWidth: .infinity)
                             .fontWeight(.semibold)
                     }
                     .buttonStyle(.borderedProminent)
+
+                    Button {
+                        copySyncCodeToKeyboard()
+                    } label: {
+                        Text("复制配置码给键盘（切键盘点「导入配置」即永久同步）")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
 
                     if !feedbackMessage.isEmpty {
                         Text(feedbackMessage)
@@ -323,7 +343,20 @@ struct ContentView: View {
         config.copilotPersona = config.copilotPersona.trimmingCharacters(in: .whitespacesAndNewlines)
         config.currentTarget = config.trimmedCurrentTarget
         PolluxSharedStore.shared.saveConfig(config)
-        feedbackMessage = customNotice ?? "配置已保存，Pollux 键盘和快捷指令已同步。"
+        Task {
+            await CopilotAdvisorEngine.shared.pushConfigStateToHost()
+        }
+        feedbackMessage = customNotice ?? "配置已保存并已同步到 Host。"
+    }
+
+    private func copySyncCodeToKeyboard() {
+        if !config.trimmedCurrentTarget.isEmpty {
+            config.registerTarget(config.trimmedCurrentTarget)
+        }
+        saveConfig()
+        let code = config.exportSyncCode()
+        UIPasteboard.general.string = code
+        feedbackMessage = "已复制配置码！现在切到 Pollux 键盘点一下「导入配置」即可永久打通（以后改目标/敲背面都自动经 Host 同步）。"
     }
 
     private func syncTargetsFromHost() {

@@ -5,6 +5,7 @@ struct CopilotConfig: Codable, Equatable {
     var hostIp: String = ""
     var hostPort: Int = 8766
     var deviceId: String = "iphone"
+    var hostSupportsVision: Bool = true
 
     var directApiEnabled: Bool = false
     var directApiBaseUrl: String = "https://api.openai.com/v1"
@@ -27,6 +28,7 @@ struct CopilotConfig: Codable, Equatable {
         hostIp = try c.decodeIfPresent(String.self, forKey: .hostIp) ?? ""
         hostPort = try c.decodeIfPresent(Int.self, forKey: .hostPort) ?? 8766
         deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? "iphone"
+        hostSupportsVision = try c.decodeIfPresent(Bool.self, forKey: .hostSupportsVision) ?? true
         directApiEnabled = try c.decodeIfPresent(Bool.self, forKey: .directApiEnabled) ?? false
         directApiBaseUrl = try c.decodeIfPresent(String.self, forKey: .directApiBaseUrl) ?? "https://api.openai.com/v1"
         directApiKey = try c.decodeIfPresent(String.self, forKey: .directApiKey) ?? ""
@@ -71,6 +73,24 @@ struct CopilotConfig: Codable, Equatable {
             }
         }
         recentTargets = Array(merged.prefix(20))
+    }
+
+    static let syncPrefix = "pollux-cfg://"
+
+    func exportSyncCode() -> String {
+        guard let data = try? JSONEncoder().encode(self) else { return "" }
+        return CopilotConfig.syncPrefix + data.base64EncodedString()
+    }
+
+    static func importSyncCode(_ raw: String) -> CopilotConfig? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(syncPrefix) else { return nil }
+        let b64 = String(trimmed.dropFirst(syncPrefix.count))
+        guard let data = Data(base64Encoded: b64),
+              let decoded = try? JSONDecoder().decode(CopilotConfig.self, from: data) else {
+            return nil
+        }
+        return decoded
     }
 }
 

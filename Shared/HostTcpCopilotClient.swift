@@ -22,14 +22,14 @@ final class HostTcpCopilotClient {
         config: CopilotConfig,
         messages: [[String: Any]],
         taskId: String,
-        timeoutSeconds: TimeInterval = 50
+        timeoutSeconds: TimeInterval = 115
     ) async -> HostInferenceResult {
         let params: [String: Any] = [
             "messages": messages,
             "response_format": ["type": "json_object"],
             "max_tokens": 1200,
             "temperature": 0.5,
-            "timeout_seconds": Int(max(10, timeoutSeconds - 5)),
+            "timeout_seconds": Int(max(15, min(115, timeoutSeconds - 5))),
         ]
         let res = await callHostCapability(
             config: config,
@@ -147,6 +147,66 @@ final class HostTcpCopilotClient {
             return (true, "已归档到 Host · \(cleanTarget)")
         }
         return (false, res.error)
+    }
+
+    func pushCopilotState(
+        config: CopilotConfig,
+        snapshot: CopilotSharedSnapshot?,
+        currentTarget: String?,
+        recentTargets: [String]?,
+        timeoutSeconds: TimeInterval = 5
+    ) async {
+        guard config.hasValidHost else { return }
+        var params: [String: Any] = [:]
+        if let snap = snapshot,
+           let data = try? JSONEncoder().encode(snap),
+           let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
+            params["snapshot"] = obj
+        }
+        if let target = currentTarget {
+            params["current_target"] = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let recents = recentTargets {
+            params["recent_targets"] = recents
+        }
+        guard !params.isEmpty else { return }
+        _ = await callHostCapability(
+            config: config,
+            providerId: "copilot:host",
+            operation: "copilot.state_set",
+            params: params,
+            taskId: "ios-copilot-sync-\(UUID().uuidString.prefix(8))",
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    func pullCopilotState(
+        config: CopilotConfig,
+        timeoutSeconds: TimeInterval = 5
+    ) async -> (Bool, CopilotSharedSnapshot?, String?, [String]) {
+        guard config.hasValidHost else {
+            return (false, nil, nil, [])
+        }
+        let res = await callHostCapability(
+            config: config,
+            providerId: "copilot:host",
+            operation: "copilot.state_get",
+            params: [:],
+            taskId: "ios-copilot-pull-\(UUID().uuidString.prefix(8))",
+            timeoutSeconds: timeoutSeconds
+        )
+        guard res.success, let state = res.payload["state"] as? [String: Any] else {
+            return (false, nil, nil, [])
+        }
+        var parsedSnapshot: CopilotSharedSnapshot? = nil
+        if let snapDict = state["snapshot"] as? [String: Any],
+           let data = try? JSONSerialization.data(withJSONObject: snapDict, options: []),
+           let decoded = try? JSONDecoder().decode(CopilotSharedSnapshot.self, from: data) {
+            parsedSnapshot = decoded
+        }
+        let target = state["current_target"] as? String
+        let recents = (state["recent_targets"] as? [String]) ?? []
+        return (true, parsedSnapshot, target, recents)
     }
 
     func callHostCapability(
