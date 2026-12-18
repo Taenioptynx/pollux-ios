@@ -6,6 +6,8 @@ struct CopilotConfig: Codable, Equatable {
     var hostPort: Int = 8766
     var deviceId: String = "iphone"
     var hostSupportsVision: Bool = true
+    /// True = full deep reasoning on Host (higher quality); False = fast mode (`reasoning_effort="none"`).
+    var deepThinkingEnabled: Bool = true
 
     var directApiEnabled: Bool = false
     var directApiBaseUrl: String = "https://api.openai.com/v1"
@@ -29,6 +31,7 @@ struct CopilotConfig: Codable, Equatable {
         hostPort = try c.decodeIfPresent(Int.self, forKey: .hostPort) ?? 8766
         deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? "iphone"
         hostSupportsVision = try c.decodeIfPresent(Bool.self, forKey: .hostSupportsVision) ?? true
+        deepThinkingEnabled = try c.decodeIfPresent(Bool.self, forKey: .deepThinkingEnabled) ?? true
         directApiEnabled = try c.decodeIfPresent(Bool.self, forKey: .directApiEnabled) ?? false
         directApiBaseUrl = try c.decodeIfPresent(String.self, forKey: .directApiBaseUrl) ?? "https://api.openai.com/v1"
         directApiKey = try c.decodeIfPresent(String.self, forKey: .directApiKey) ?? ""

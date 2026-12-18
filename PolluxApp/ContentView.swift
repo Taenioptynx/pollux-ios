@@ -181,7 +181,13 @@ struct ContentView: View {
                         TextField("设备 ID（默认 iphone）", text: $config.deviceId)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Toggle("向 Host 发送压缩截图（关闭则仅发离线 OCR，本地模型极速 2–4 秒）", isOn: $config.hostSupportsVision)
+                        Toggle("向 Host 发送压缩截图（关闭则仅发离线 OCR，本地模型更省时）", isOn: $config.hostSupportsVision)
+                        Toggle("深度思考模式（开=满血思考更准；关=极速快答 ~7 秒）", isOn: $config.deepThinkingEnabled)
+                            .onChange(of: config.deepThinkingEnabled) { _ in
+                                saveConfig(customNotice: config.deepThinkingEnabled
+                                    ? "已切换为「🧠 深度思考」（满血推理，复杂博弈更准）。"
+                                    : "已切换为「⚡ 极速快答」（跳过冗长思考，日常秒回）。")
+                            }
                     }
                 }
 

@@ -16,6 +16,7 @@ final class KeyboardViewController: UIInputViewController {
     private let cardsScroll = UIScrollView()
     private let adviseButton = UIButton(type: .system)
     private let archiveButton = UIButton(type: .system)
+    private let thinkModeButton = UIButton(type: .system)
 
     private var suggestionActions: [Int: CopilotSuggestion] = [:]
     private var isObservingDarwin = false
@@ -174,6 +175,13 @@ final class KeyboardViewController: UIInputViewController {
             chipsStack.bottomAnchor.constraint(equalTo: chipsScroll.bottomAnchor),
             chipsStack.heightAnchor.constraint(equalTo: chipsScroll.heightAnchor),
         ])
+
+        thinkModeButton.setTitle("🧠深思", for: .normal)
+        thinkModeButton.titleLabel?.font = .boldSystemFont(ofSize: 11)
+        thinkModeButton.layer.cornerRadius = 11
+        thinkModeButton.contentEdgeInsets = UIEdgeInsets(top: 3, left: 10, bottom: 3, right: 10)
+        thinkModeButton.addTarget(self, action: #selector(handleToggleThinkMode), for: .touchUpInside)
+        chipsStack.addArrangedSubview(thinkModeButton)
 
         let quickChips: [(String, String)] = [
             ("自然稳妥", "给出自然稳妥、像真人聊天的回复"),
@@ -389,6 +397,26 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    @objc private func handleToggleThinkMode() {
+        var cfg = PolluxSharedStore.shared.loadConfig()
+        cfg.deepThinkingEnabled.toggle()
+        PolluxSharedStore.shared.saveConfig(cfg)
+        refreshThinkModeButton(cfg)
+        statusLabel.text = cfg.deepThinkingEnabled ? "已切：🧠深思（满血）" : "已切：⚡快思（极速）"
+    }
+
+    private func refreshThinkModeButton(_ cfg: CopilotConfig) {
+        if cfg.deepThinkingEnabled {
+            thinkModeButton.setTitle("🧠深思", for: .normal)
+            thinkModeButton.setTitleColor(UIColor(red: 0.88, green: 0.82, blue: 1.0, alpha: 1), for: .normal)
+            thinkModeButton.backgroundColor = UIColor(red: 0.28, green: 0.20, blue: 0.45, alpha: 1)
+        } else {
+            thinkModeButton.setTitle("⚡快思", for: .normal)
+            thinkModeButton.setTitleColor(UIColor(red: 1.0, green: 0.92, blue: 0.62, alpha: 1), for: .normal)
+            thinkModeButton.backgroundColor = UIColor(red: 0.30, green: 0.24, blue: 0.10, alpha: 1)
+        }
+    }
+
     @objc private func handleQuickAdvise() {
         runKeyboardAdvise(userHint: "")
     }
@@ -442,6 +470,7 @@ final class KeyboardViewController: UIInputViewController {
     func refreshFromStore() {
         let cfg = PolluxSharedStore.shared.loadConfig()
         refreshTargetButton(cfg)
+        refreshThinkModeButton(cfg)
         let needsConfigImport = !cfg.hasValidHost && !cfg.hasValidDirectApi
         importConfigButton.isHidden = !needsConfigImport
 

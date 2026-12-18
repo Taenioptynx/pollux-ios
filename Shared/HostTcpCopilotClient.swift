@@ -49,6 +49,7 @@ final class HostTcpCopilotClient {
             "source_desc": sourceDesc,
             "include_image": includeImage,
             "persona": persona,
+            "reasoning_effort": config.deepThinkingEnabled ? "" : "none",
         ]
         if includeImage, let imgUrl = visionDataUrl, !imgUrl.isEmpty {
             params["vision_data_url"] = imgUrl
@@ -87,13 +88,16 @@ final class HostTcpCopilotClient {
         taskId: String,
         timeoutSeconds: TimeInterval = 115
     ) async -> HostInferenceResult {
-        let params: [String: Any] = [
+        var params: [String: Any] = [
             "messages": messages,
             "response_format": ["type": "json_object"],
             "max_tokens": 4096,
             "temperature": 0.5,
             "timeout_seconds": Int(max(15, min(115, timeoutSeconds - 5))),
         ]
+        if !config.deepThinkingEnabled {
+            params["reasoning_effort"] = "none"
+        }
         let res = await callHostCapability(
             config: config,
             providerId: "inference:host",
