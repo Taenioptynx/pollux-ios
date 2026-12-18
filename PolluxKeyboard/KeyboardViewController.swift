@@ -19,6 +19,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private var suggestionActions: [Int: CopilotSuggestion] = [:]
     private var isObservingDarwin = false
+    private var hostPollTask: Task<Void, Never>? = nil
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -34,7 +35,13 @@ final class KeyboardViewController: UIInputViewController {
         pullFromHostIfPossible()
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stopHostPolling()
+    }
+
     deinit {
+        hostPollTask?.cancel()
         if isObservingDarwin {
             let center = CFNotificationCenterGetDarwinNotifyCenter()
             let observer = Unmanaged.passUnretained(self).toOpaque()
@@ -307,9 +314,39 @@ final class KeyboardViewController: UIInputViewController {
                 self.refreshFromStore()
                 if !ok && showFeedbackOnFail {
                     self.statusLabel.text = "暂未连上 Host（请检查 Wi-Fi）"
+                } else if PolluxSharedStore.shared.loadSnapshot().loading {
+                    self.startHostPollingIfNeeded()
                 }
             }
         }
+    }
+
+    private func startHostPollingIfNeeded() {
+        guard hostPollTask == nil, self.hasFullAccess else { return }
+        let cfg = PolluxSharedStore.shared.loadConfig()
+        guard cfg.hasValidHost else { return }
+        hostPollTask = Task { [weak self] in
+            for _ in 0..<35 {
+                if Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                if Task.isCancelled { break }
+                let ok = await CopilotAdvisorEngine.shared.pullLatestStateFromHost()
+                let done = await MainActor.run { () -> Bool in
+                    guard let self = self else { return true }
+                    self.refreshFromStore()
+                    return ok && !PolluxSharedStore.shared.loadSnapshot().loading
+                }
+                if done { break }
+            }
+            await MainActor.run {
+                self?.hostPollTask = nil
+            }
+        }
+    }
+
+    private func stopHostPolling() {
+        hostPollTask?.cancel()
+        hostPollTask = nil
     }
 
     @objc private func handleManualArchiveDraft() {

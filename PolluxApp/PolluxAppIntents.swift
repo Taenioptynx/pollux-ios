@@ -32,6 +32,24 @@ struct AnalyzeScreenIntent: AppIntent {
             PolluxSharedStore.shared.saveConfig(cfg)
         }
 
+        let cfg = PolluxSharedStore.shared.loadConfig()
+        if cfg.hasValidHost {
+            let (submitted, submitMsg) = await CopilotAdvisorEngine.shared.submitAsyncAdvice(
+                imageData: imgData,
+                clipboardText: nil,
+                draftText: nil,
+                userHint: hint,
+                sourceDesc: imgData == nil ? "快捷指令文本" : "快捷指令截屏"
+            )
+            if submitted {
+                return .result(dialog: IntentDialog(stringLiteral: submitMsg))
+            }
+            if !cfg.hasValidDirectApi {
+                await postLocalNotification(title: "Pollux 提交失败", body: submitMsg)
+                return .result(dialog: IntentDialog(stringLiteral: submitMsg))
+            }
+        }
+
         let advice = await CopilotAdvisorEngine.shared.requestAdvice(
             imageData: imgData,
             clipboardText: nil,

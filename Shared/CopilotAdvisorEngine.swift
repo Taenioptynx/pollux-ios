@@ -18,6 +18,66 @@ final class CopilotAdvisorEngine {
 
     private init() {}
 
+    /// Fast fire-and-forget submission for iOS Back Tap / Shortcuts (`openAppWhenRun = false`).
+    /// Finishes in <0.5s once Host ACKs the job so iOS Shortcuts never hits its ~30s background timeout.
+    func submitAsyncAdvice(
+        imageData: Data?,
+        clipboardText: String?,
+        draftText: String?,
+        userHint: String = "",
+        sourceDesc: String = "快捷指令截屏"
+    ) async -> (Bool, String) {
+        let cfg = store.loadConfig()
+        guard cfg.hasValidHost else {
+            return (false, "未配置 Pollux Host")
+        }
+        let activeTarget = cfg.trimmedCurrentTarget
+        let cleanHint = userHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanClip = clipboardText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanDraft = draftText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let priorAdvice = store.loadSnapshot().advice
+
+        var ocrText = ""
+        var visionDataUrl: String? = nil
+        if let img = imageData, !img.isEmpty {
+            ocrText = await VisionOcrHelper.recognizeText(from: img)
+            if cfg.hostSupportsVision {
+                visionDataUrl = VisionOcrHelper.makeVisionJpegDataUrl(from: img, maxLongEdge: 768, quality: 0.72)
+            }
+        }
+        if visionDataUrl == nil && ocrText.isEmpty && cleanClip.isEmpty && cleanDraft.isEmpty && cleanHint.isEmpty {
+            return (false, "未采集到截图或文本内容")
+        }
+
+        let submitRes = await hostClient.submitAsyncJob(
+            config: cfg,
+            target: activeTarget,
+            ocrText: ocrText,
+            clipboardText: cleanClip,
+            draftText: cleanDraft,
+            userHint: cleanHint,
+            sourceDesc: sourceDesc,
+            visionDataUrl: visionDataUrl,
+            includeImage: cfg.hostSupportsVision && visionDataUrl != nil,
+            persona: cfg.copilotPersona
+        )
+
+        if submitRes.accepted {
+            let snap = CopilotSharedSnapshot(
+                loading: true,
+                statusText: submitRes.statusText,
+                errorText: "",
+                advice: priorAdvice,
+                updatedAtMs: 0
+            )
+            store.saveSnapshot(snap)
+            let targetTag = activeTarget.isEmpty ? "" : " 🎯\(activeTarget)"
+            let memTag = submitRes.shortMemoryTurns > 0 ? "（短记忆\(submitRes.shortMemoryTurns)轮）" : ""
+            return (true, "已交给 Host 后台分析\(targetTag)\(memTag)，切到 Pollux 键盘自动弹出建议")
+        }
+        return (false, submitRes.error)
+    }
+
     @discardableResult
     func requestAdvice(
         imageData: Data?,
@@ -70,41 +130,91 @@ final class CopilotAdvisorEngine {
         var backendUsed = ""
         var hostError = ""
 
-        // 1. Pollux Host TCP first
+        // 1. Pollux Host TCP first — prefer Host async loaded session (with short-term memory),
+        // falling back to legacy synchronous `inference:host` if connected to an older Host.
         if cfg.hasValidHost {
-            let thinkingSnap = CopilotSharedSnapshot(
-                loading: true,
-                statusText: targetProfile != nil
-                    ? "已读档【\(activeTarget)】，正在请教 Host..."
-                    : (cfg.hostSupportsVision ? "正在请教 Pollux Host（识图）..." : "正在请教 Pollux Host（极速OCR）..."),
-                errorText: "",
-                advice: priorAdvice
-            )
-            store.saveSnapshot(thinkingSnap)
-            await hostClient.pushCopilotState(
+            let submitRes = await hostClient.submitAsyncJob(
                 config: cfg,
-                snapshot: thinkingSnap,
-                currentTarget: activeTarget,
-                recentTargets: cfg.recentTargets
-            )
-            let hostMessages = buildMessages(
-                config: cfg,
-                targetName: activeTarget,
-                targetProfile: targetProfile,
+                target: activeTarget,
                 ocrText: ocrText,
                 clipboardText: cleanClip,
                 draftText: cleanDraft,
                 userHint: cleanHint,
+                sourceDesc: sourceDesc,
                 visionDataUrl: visionDataUrl,
-                includeImage: cfg.hostSupportsVision
+                includeImage: cfg.hostSupportsVision && visionDataUrl != nil,
+                persona: cfg.copilotPersona
             )
-            let taskId = "ios-copilot-\(UUID().uuidString.prefix(8))"
-            let hostRes = await hostClient.complete(config: cfg, messages: hostMessages, taskId: taskId)
-            if hostRes.success {
-                rawContent = hostRes.content
-                backendUsed = targetProfile != nil ? "Host(已读档)" : "Pollux Host"
+            if submitRes.accepted {
+                let priorAdviceTs = priorAdvice?.timestampMs ?? 0
+                let pendingSnap = CopilotSharedSnapshot(
+                    loading: true,
+                    statusText: submitRes.statusText,
+                    errorText: "",
+                    advice: priorAdvice,
+                    updatedAtMs: 0
+                )
+                store.saveSnapshot(pendingSnap)
+
+                // Poll Host until background session job completes (immune to PC/iPhone clock skew)
+                for _ in 0..<75 {
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    let (ok, remoteSnap, _, _) = await hostClient.pullCopilotState(config: cfg, timeoutSeconds: 4)
+                    if ok, let snap = remoteSnap, !snap.loading {
+                        let gotNewAdvice = (snap.advice?.timestampMs ?? 0) != priorAdviceTs
+                        if gotNewAdvice || !snap.errorText.isEmpty {
+                            store.saveSnapshot(snap)
+                            if let adv = snap.advice, snap.errorText.isEmpty {
+                                return adv
+                            }
+                            hostError = snap.errorText.isEmpty ? "Host 参谋失败" : snap.errorText
+                            break
+                        }
+                    }
+                }
+                if hostError.isEmpty {
+                    let latest = store.loadSnapshot()
+                    if !latest.loading, let adv = latest.advice, latest.errorText.isEmpty {
+                        return adv
+                    }
+                    hostError = "Host 仍在后台计算，稍后切键盘点「同步」即可查看"
+                }
             } else {
-                hostError = hostRes.error
+                // Legacy synchronous fallback for older Host versions
+                let thinkingSnap = CopilotSharedSnapshot(
+                    loading: true,
+                    statusText: targetProfile != nil
+                        ? "已读档【\(activeTarget)】，正在请教 Host..."
+                        : (cfg.hostSupportsVision ? "正在请教 Pollux Host（识图）..." : "正在请教 Pollux Host（极速OCR）..."),
+                    errorText: "",
+                    advice: priorAdvice
+                )
+                store.saveSnapshot(thinkingSnap)
+                await hostClient.pushCopilotState(
+                    config: cfg,
+                    snapshot: thinkingSnap,
+                    currentTarget: activeTarget,
+                    recentTargets: cfg.recentTargets
+                )
+                let hostMessages = buildMessages(
+                    config: cfg,
+                    targetName: activeTarget,
+                    targetProfile: targetProfile,
+                    ocrText: ocrText,
+                    clipboardText: cleanClip,
+                    draftText: cleanDraft,
+                    userHint: cleanHint,
+                    visionDataUrl: visionDataUrl,
+                    includeImage: cfg.hostSupportsVision
+                )
+                let taskId = "ios-copilot-\(UUID().uuidString.prefix(8))"
+                let hostRes = await hostClient.complete(config: cfg, messages: hostMessages, taskId: taskId)
+                if hostRes.success {
+                    rawContent = hostRes.content
+                    backendUsed = targetProfile != nil ? "Host(已读档)" : "Pollux Host"
+                } else {
+                    hostError = hostRes.error
+                }
             }
         }
 
@@ -272,7 +382,9 @@ final class CopilotAdvisorEngine {
 
         if let snap = remoteSnap {
             let localSnap = store.loadSnapshot()
-            if snap.updatedAtMs >= localSnap.updatedAtMs || (localSnap.advice == nil && snap.advice != nil) {
+            let finishedTransition = localSnap.loading && !snap.loading
+            let adviceChanged = (snap.advice?.timestampMs ?? 0) != (localSnap.advice?.timestampMs ?? 0)
+            if finishedTransition || adviceChanged || snap.updatedAtMs >= localSnap.updatedAtMs || (localSnap.advice == nil && snap.advice != nil) {
                 store.saveSnapshot(snap)
             }
         }

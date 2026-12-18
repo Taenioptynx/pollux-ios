@@ -8,6 +8,15 @@ struct HostInferenceResult {
     let error: String
 }
 
+struct HostAsyncSubmitResult {
+    let accepted: Bool
+    let jobId: String
+    let statusText: String
+    let targetLoaded: Bool
+    let shortMemoryTurns: Int
+    let error: String
+}
+
 struct HostCapabilityResponse {
     let success: Bool
     let payload: [String: Any]
@@ -18,6 +27,60 @@ struct HostCapabilityResponse {
 /// Supports inference (`inference:host`), target profile lookup (`memory.profile_get`),
 /// target list sync (`memory.profile_list`), and post-turn archiving (`memory.consolidate`).
 final class HostTcpCopilotClient {
+    func submitAsyncJob(
+        config: CopilotConfig,
+        target: String,
+        ocrText: String,
+        clipboardText: String,
+        draftText: String,
+        userHint: String,
+        sourceDesc: String,
+        visionDataUrl: String?,
+        includeImage: Bool,
+        persona: String,
+        timeoutSeconds: TimeInterval = 8
+    ) async -> HostAsyncSubmitResult {
+        var params: [String: Any] = [
+            "target": target,
+            "ocr_text": ocrText,
+            "clipboard_text": clipboardText,
+            "draft_text": draftText,
+            "user_hint": userHint,
+            "source_desc": sourceDesc,
+            "include_image": includeImage,
+            "persona": persona,
+        ]
+        if includeImage, let imgUrl = visionDataUrl, !imgUrl.isEmpty {
+            params["vision_data_url"] = imgUrl
+        }
+        let res = await callHostCapability(
+            config: config,
+            providerId: "copilot:host",
+            operation: "copilot.submit_async",
+            params: params,
+            taskId: "ios-copilot-async-\(UUID().uuidString.prefix(8))",
+            timeoutSeconds: timeoutSeconds
+        )
+        guard res.success, (res.payload["accepted"] as? Bool) == true else {
+            return HostAsyncSubmitResult(
+                accepted: false,
+                jobId: "",
+                statusText: "",
+                targetLoaded: false,
+                shortMemoryTurns: 0,
+                error: res.error.isEmpty ? "Host 未受理异步参谋任务" : res.error
+            )
+        }
+        return HostAsyncSubmitResult(
+            accepted: true,
+            jobId: (res.payload["job_id"] as? String) ?? "",
+            statusText: (res.payload["statusText"] as? String) ?? "Host 后台分析中...",
+            targetLoaded: (res.payload["target_loaded"] as? Bool) ?? false,
+            shortMemoryTurns: (res.payload["short_memory_turns"] as? Int) ?? 0,
+            error: ""
+        )
+    }
+
     func complete(
         config: CopilotConfig,
         messages: [[String: Any]],
