@@ -159,8 +159,8 @@ final class CopilotAdvisorEngine {
                 // Poll Host until background session job completes (immune to PC/iPhone clock skew)
                 for _ in 0..<75 {
                     try? await Task.sleep(nanoseconds: 800_000_000)
-                    let (ok, remoteSnap, _, _) = await hostClient.pullCopilotState(config: cfg, timeoutSeconds: 4)
-                    if ok, let snap = remoteSnap, !snap.loading {
+                    let pulled = await hostClient.pullCopilotState(config: cfg, timeoutSeconds: 4)
+                    if pulled.ok, let snap = pulled.snapshot, !snap.loading {
                         let gotNewAdvice = (snap.advice?.timestampMs ?? 0) != priorAdviceTs
                         if gotNewAdvice || !snap.errorText.isEmpty {
                             store.saveSnapshot(snap)
@@ -345,8 +345,8 @@ final class CopilotAdvisorEngine {
         return (ok, msg)
     }
 
-    /// Pushes current target & recent target list to Host so Keyboard & App stay synced even without App Groups.
-    func pushConfigStateToHost() async {
+    /// Pushes Keyboard's explicit target selection to Host (authoritative target).
+    func pushTargetSelectionToHost() async {
         let cfg = store.loadConfig()
         guard cfg.hasValidHost else { return }
         await hostClient.pushCopilotState(
@@ -357,21 +357,48 @@ final class CopilotAdvisorEngine {
         )
     }
 
-    /// Pulls latest Back-Tap advice & target state from Pollux Host (bypasses free Apple ID App Group limits!).
+    /// Pushes Main App's backing data (all targets + curated keyboard target whitelist) to Host
+    /// WITHOUT overwriting Keyboard's currently active target.
+    func pushSupportDataToHost() async {
+        let cfg = store.loadConfig()
+        guard cfg.hasValidHost else { return }
+        await hostClient.pushCopilotState(
+            config: cfg,
+            snapshot: nil,
+            currentTarget: nil,
+            recentTargets: cfg.recentTargets,
+            keyboardTargets: cfg.hasCustomKeyboardTargets ? cfg.keyboardTargets : nil,
+            hasCustomKeyboardTargets: cfg.hasCustomKeyboardTargets
+        )
+    }
+
+    /// Backwards-compatible alias for target push.
+    func pushConfigStateToHost() async {
+        await pushTargetSelectionToHost()
+    }
+
+    /// Pulls latest Back-Tap advice, active target, and curated keyboard target whitelist from Pollux Host.
     @discardableResult
     func pullLatestStateFromHost() async -> Bool {
         var cfg = store.loadConfig()
         guard cfg.hasValidHost else { return false }
-        let (ok, remoteSnap, remoteTarget, remoteRecents) = await hostClient.pullCopilotState(config: cfg)
-        guard ok else { return false }
+        let pulled = await hostClient.pullCopilotState(config: cfg)
+        guard pulled.ok else { return false }
 
         var cfgChanged = false
-        if !remoteRecents.isEmpty {
+        if !pulled.recentTargets.isEmpty {
             let before = cfg.recentTargets
-            cfg.mergeKnownTargets(remoteRecents)
+            cfg.mergeKnownTargets(pulled.recentTargets)
             if cfg.recentTargets != before { cfgChanged = true }
         }
-        if let rt = remoteTarget, rt != cfg.trimmedCurrentTarget {
+        if pulled.hasCustomKeyboardTargets, let remoteKb = pulled.keyboardTargets {
+            if !cfg.hasCustomKeyboardTargets || cfg.keyboardTargets != remoteKb {
+                cfg.keyboardTargets = remoteKb
+                cfg.hasCustomKeyboardTargets = true
+                cfgChanged = true
+            }
+        }
+        if let rt = pulled.currentTarget, rt != cfg.trimmedCurrentTarget {
             cfg.currentTarget = rt
             if !rt.isEmpty { cfg.registerTarget(rt) }
             cfgChanged = true
@@ -380,7 +407,7 @@ final class CopilotAdvisorEngine {
             store.saveConfig(cfg)
         }
 
-        if let snap = remoteSnap {
+        if let snap = pulled.snapshot {
             let localSnap = store.loadSnapshot()
             let finishedTransition = localSnap.loading && !snap.loading
             let adviceChanged = (snap.advice?.timestampMs ?? 0) != (localSnap.advice?.timestampMs ?? 0)
@@ -391,13 +418,14 @@ final class CopilotAdvisorEngine {
         return true
     }
 
-    /// Pulls known target names from Host's `TargetProfileStore` and merges them into local quick-switch list.
+    /// Pulls known target names from Host's `TargetProfileStore` and merges them into local target catalog.
     func syncTargetsFromHost() async -> (Bool, [String], String) {
         var cfg = store.loadConfig()
         let (ok, names, err) = await hostClient.listTargetProfiles(config: cfg)
         if ok && !names.isEmpty {
             cfg.mergeKnownTargets(names)
             store.saveConfig(cfg)
+            await pushSupportDataToHost()
         }
         return (ok, names, err)
     }

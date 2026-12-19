@@ -19,7 +19,12 @@ struct CopilotConfig: Codable, Equatable {
 
     /// Current conversation target/person for Host profile reading & archiving (empty = no target / no archive).
     var currentTarget: String = ""
+    /// All known targets synced from Host or manually registered.
     var recentTargets: [String] = []
+    /// Curated subset of targets allowed to appear in Pollux Keyboard's quick picker.
+    var keyboardTargets: [String] = []
+    /// False = show all `recentTargets` in Keyboard; True = show only curated `keyboardTargets`.
+    var hasCustomKeyboardTargets: Bool = false
     var autoArchiveToHost: Bool = true
 
     init() {}
@@ -40,11 +45,43 @@ struct CopilotConfig: Codable, Equatable {
         copilotPersona = try c.decodeIfPresent(String.self, forKey: .copilotPersona) ?? ""
         currentTarget = try c.decodeIfPresent(String.self, forKey: .currentTarget) ?? ""
         recentTargets = try c.decodeIfPresent([String].self, forKey: .recentTargets) ?? []
+        keyboardTargets = try c.decodeIfPresent([String].self, forKey: .keyboardTargets) ?? []
+        hasCustomKeyboardTargets = try c.decodeIfPresent(Bool.self, forKey: .hasCustomKeyboardTargets) ?? false
         autoArchiveToHost = try c.decodeIfPresent(Bool.self, forKey: .autoArchiveToHost) ?? true
     }
 
     var trimmedCurrentTarget: String {
         currentTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Targets shown inside Pollux Keyboard's target picker bar.
+    var activeKeyboardTargets: [String] {
+        if hasCustomKeyboardTargets {
+            return keyboardTargets.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        }
+        return recentTargets.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    func isTargetVisibleInKeyboard(_ rawName: String) -> Bool {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return false }
+        return activeKeyboardTargets.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame })
+    }
+
+    mutating func setTargetVisibleInKeyboard(_ rawName: String, visible: Bool) {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if !hasCustomKeyboardTargets {
+            keyboardTargets = recentTargets
+            hasCustomKeyboardTargets = true
+        }
+        if visible {
+            if !keyboardTargets.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                keyboardTargets.append(name)
+            }
+        } else {
+            keyboardTargets.removeAll(where: { $0.caseInsensitiveCompare(name) == .orderedSame })
+        }
     }
 
     var hasValidHost: Bool {

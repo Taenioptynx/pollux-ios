@@ -23,6 +23,15 @@ struct HostCapabilityResponse {
     let error: String
 }
 
+struct PulledCopilotState {
+    let ok: Bool
+    let snapshot: CopilotSharedSnapshot?
+    let currentTarget: String?
+    let recentTargets: [String]
+    let keyboardTargets: [String]?
+    let hasCustomKeyboardTargets: Bool
+}
+
 /// Short-lived native TCP JSONL v2 client speaking the Pollux Host protocol (default port 8766).
 /// Supports inference (`inference:host`), target profile lookup (`memory.profile_get`),
 /// target list sync (`memory.profile_list`), and post-turn archiving (`memory.consolidate`).
@@ -221,6 +230,8 @@ final class HostTcpCopilotClient {
         snapshot: CopilotSharedSnapshot?,
         currentTarget: String?,
         recentTargets: [String]?,
+        keyboardTargets: [String]? = nil,
+        hasCustomKeyboardTargets: Bool? = nil,
         timeoutSeconds: TimeInterval = 5
     ) async {
         guard config.hasValidHost else { return }
@@ -236,6 +247,10 @@ final class HostTcpCopilotClient {
         if let recents = recentTargets {
             params["recent_targets"] = recents
         }
+        if let kbTargets = keyboardTargets {
+            params["keyboard_targets"] = kbTargets
+            params["has_custom_keyboard_targets"] = hasCustomKeyboardTargets ?? true
+        }
         guard !params.isEmpty else { return }
         _ = await callHostCapability(
             config: config,
@@ -250,9 +265,12 @@ final class HostTcpCopilotClient {
     func pullCopilotState(
         config: CopilotConfig,
         timeoutSeconds: TimeInterval = 5
-    ) async -> (Bool, CopilotSharedSnapshot?, String?, [String]) {
+    ) async -> PulledCopilotState {
         guard config.hasValidHost else {
-            return (false, nil, nil, [])
+            return PulledCopilotState(
+                ok: false, snapshot: nil, currentTarget: nil,
+                recentTargets: [], keyboardTargets: nil, hasCustomKeyboardTargets: false
+            )
         }
         let res = await callHostCapability(
             config: config,
@@ -263,7 +281,10 @@ final class HostTcpCopilotClient {
             timeoutSeconds: timeoutSeconds
         )
         guard res.success, let state = res.payload["state"] as? [String: Any] else {
-            return (false, nil, nil, [])
+            return PulledCopilotState(
+                ok: false, snapshot: nil, currentTarget: nil,
+                recentTargets: [], keyboardTargets: nil, hasCustomKeyboardTargets: false
+            )
         }
         var parsedSnapshot: CopilotSharedSnapshot? = nil
         if let snapDict = state["snapshot"] as? [String: Any],
@@ -273,7 +294,16 @@ final class HostTcpCopilotClient {
         }
         let target = state["current_target"] as? String
         let recents = (state["recent_targets"] as? [String]) ?? []
-        return (true, parsedSnapshot, target, recents)
+        let hasCustomKb = (state["has_custom_keyboard_targets"] as? Bool) ?? false
+        let kbTargets = state["keyboard_targets"] as? [String]
+        return PulledCopilotState(
+            ok: true,
+            snapshot: parsedSnapshot,
+            currentTarget: target,
+            recentTargets: recents,
+            keyboardTargets: kbTargets,
+            hasCustomKeyboardTargets: hasCustomKb
+        )
     }
 
     func callHostCapability(

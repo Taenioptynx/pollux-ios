@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var config: CopilotConfig = PolluxSharedStore.shared.loadConfig()
     @State private var snapshot: CopilotSharedSnapshot = PolluxSharedStore.shared.loadSnapshot()
     @State private var hostPortText: String = String(PolluxSharedStore.shared.loadConfig().hostPort)
+    @State private var newTargetDraft: String = ""
     @State private var feedbackMessage: String = ""
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var testHint: String = ""
@@ -29,14 +30,19 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             Form {
-                // Status Overview
+                // 1. Status Overview (read-only view of Keyboard's active target)
                 Section("参谋运行状态") {
                     LabeledContent("模型链路", value: routeDescription)
                     LabeledContent(
-                        "当前应对目标",
-                        value: config.trimmedCurrentTarget.isEmpty ? "未指定（不留档）" : "🎯 \(config.trimmedCurrentTarget)"
+                        "键盘当前目标",
+                        value: config.trimmedCurrentTarget.isEmpty ? "不留档（由键盘切换）" : "🎯 \(config.trimmedCurrentTarget)"
                     )
-                    LabeledContent("共享容器", value: PolluxSharedStore.shared.isUsingSharedContainer ? "已就绪" : "Host 中转同步")
+                    LabeledContent(
+                        "键盘可见目标",
+                        value: "\(config.activeKeyboardTargets.count) / \(config.recentTargets.count) 个"
+                    )
+                    LabeledContent("数据通道", value: PolluxSharedStore.shared.isUsingSharedContainer ? "App Group 共享" : "Host 中转同步")
+
                     if !PolluxSharedStore.shared.isUsingSharedContainer {
                         Button {
                             copySyncCodeToKeyboard()
@@ -46,11 +52,8 @@ struct ContentView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.indigo)
-                        .controlSize(.small)
                     }
-                    Text("App Group: \(PolluxSharedStore.shared.resolvedAppGroupId)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+
                     if !snapshot.statusText.isEmpty {
                         Text("最近状态：\(snapshot.statusText)")
                             .font(.footnote)
@@ -61,118 +64,116 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
+                    if !feedbackMessage.isEmpty {
+                        Text(feedbackMessage)
+                            .font(.caption)
+                            .foregroundStyle(.blue)
+                    }
                 }
 
-                // Current Target & Host Archiving Section
-                Section("当前应对目标与 Host 留档") {
-                    TextField("输入当前对话对象（如 王经理 / 客户A，留空即不留档）", text: $config.currentTarget)
-                        .autocorrectionDisabled()
+                // 2. Keyboard Backing Data: Sync Host target catalog & choose which targets appear in Keyboard
+                Section {
+                    Button {
+                        syncTargetsFromHost()
+                    } label: {
+                        HStack {
+                            Label(syncingTargets ? "正在从 Host 同步目标..." : "从 Host 同步全部目标名单", systemImage: "arrow.triangle.2.circlepath")
+                            Spacer()
+                            Text("共 \(config.recentTargets.count) 个")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(syncingTargets)
 
                     HStack(spacing: 8) {
-                        Button("保存目标") {
-                            if !config.trimmedCurrentTarget.isEmpty {
-                                config.registerTarget(config.trimmedCurrentTarget)
-                            }
-                            saveConfig(customNotice: config.trimmedCurrentTarget.isEmpty
-                                ? "已切为「不留档」模式。"
-                                : "已将当前应对目标设为「\(config.trimmedCurrentTarget)」，并同步到键盘。")
+                        TextField("手动补充新目标名（可选）", text: $newTargetDraft)
+                            .autocorrectionDisabled()
+                        Button("添加") {
+                            let clean = newTargetDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !clean.isEmpty else { return }
+                            config.registerTarget(clean)
+                            config.setTargetVisibleInKeyboard(clean, visible: true)
+                            newTargetDraft = ""
+                            persistSupportData(notice: "已添加「\(clean)」并勾选显示在键盘目标栏。")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        Button("清除(不留档)") {
-                            config.currentTarget = ""
-                            saveConfig(customNotice: "已清除当前目标（私密不留档）。")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button(syncingTargets ? "同步中..." : "同步 Host 目标") {
-                            syncTargetsFromHost()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(syncingTargets)
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.indigo)
+                        .disabled(newTargetDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
-                    if !config.recentTargets.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(config.recentTargets, id: \.self) { name in
-                                    let isSelected = config.trimmedCurrentTarget.caseInsensitiveCompare(name) == .orderedSame
-                                    Button {
-                                        config.currentTarget = name
-                                        config.registerTarget(name)
-                                        saveConfig(customNotice: "已切换应对目标：\(name)")
-                                    } label: {
-                                        Text(isSelected ? "🎯 \(name)" : name)
-                                            .font(.caption)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(isSelected ? Color.indigo : Color.secondary.opacity(0.18))
-                                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                    if config.recentTargets.isEmpty {
+                        Text("尚未同步目标：填好下方 Host IP 后点「从 Host 同步全部目标名单」即可拉取档案库联系人。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(config.recentTargets, id: \.self) { name in
+                            Toggle(isOn: Binding(
+                                get: { config.isTargetVisibleInKeyboard(name) },
+                                set: { isOn in
+                                    config.setTargetVisibleInKeyboard(name, visible: isOn)
+                                    persistSupportData(notice: isOn
+                                        ? "已将「\(name)」加入键盘快捷目标栏（同步到 Host）。"
+                                        : "已从键盘隐藏「\(name)」（Host 档案保留）。")
+                                }
+                            )) {
+                                HStack(spacing: 6) {
+                                    Text(name)
+                                    if config.trimmedCurrentTarget.caseInsensitiveCompare(name) == .orderedSame {
+                                        Text("当前")
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.indigo.opacity(0.16))
+                                            .foregroundStyle(.indigo)
                                             .clipShape(Capsule())
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.vertical, 2)
+                        }
+
+                        HStack {
+                            Button("全部显示") {
+                                config.keyboardTargets = config.recentTargets
+                                config.hasCustomKeyboardTargets = true
+                                persistSupportData(notice: "已将全部 \(config.recentTargets.count) 个目标放进键盘快捷栏。")
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+
+                            Spacer()
+
+                            Button("全部隐藏") {
+                                config.keyboardTargets = []
+                                config.hasCustomKeyboardTargets = true
+                                persistSupportData(notice: "已隐藏全部键盘快捷目标（仅保留不留档）。")
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         }
                     }
 
                     Toggle("采纳建议时自动留档到 Host 档案库", isOn: $config.autoArchiveToHost)
                         .onChange(of: config.autoArchiveToHost) { _ in
-                            saveConfig(customNotice: config.autoArchiveToHost
-                                ? "已开启自动留档：在键盘点「直填/替换」时自动归档到 Host。"
-                                : "已关闭自动留档（仍可在键盘手动点「留档」）。")
+                            persistLocalSettings(notice: config.autoArchiveToHost
+                                ? "已开启自动留档：键盘点直填/替换时自动归档到 Host。"
+                                : "已关闭自动留档（仍可在键盘手动点留档）。")
                         }
-
-                    Text("开启后：敲背面看屏会自动从 Host 读取该目标的历史画像与未完事项；你在键盘点选直填时，会自动回传给 Host 更新该目标档案。也可在 Pollux 键盘左上角一键切换目标。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("键盘目标白名单（决定键盘里显示谁）")
+                } footer: {
+                    Text("主 App 只负责同步名单与勾选哪些目标出现在键盘里；日常切换「正在跟谁聊」，直接在微信 Pollux 键盘左上角点 🎯 一步直选，两端互不打架。")
                 }
 
-                // Setup Guide for Keyboard + Back Tap Shortcuts
-                Section("两步启用（模型参谋 · 我来操作）") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("1. 开启 Pollux 参谋键盘")
-                            .font(.subheadline.bold())
-                        Text("设置 → 通用 → 键盘 → 键盘 → 添加新键盘 → Pollux → 点进 Pollux 打开「允许完全访问」（用于联网与同步参谋结果）。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack {
-                            Button("打开系统设置") {
-                                if let url = URL(string: UIApplication.openSettingsURLString) {
-                                    UIApplication.shared.open(url)
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-
-                            Button("允许完成通知") {
-                                requestNotificationPermission()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.vertical, 4)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("2. 绑定「轻点背面 / 操作按钮」一键看屏")
-                            .font(.subheadline.bold())
-                        Text("在 Apple「快捷指令」新建指令：\n  ① 添加动作「截屏」（不存相册）\n  ② 添加动作「Pollux 看屏参谋」并传入截屏\n再去 设置 → 辅助功能 → 触控 → 轻点背面（或操作按钮 / 小白点）绑定该快捷指令即可！")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                // Pollux Host Config
+                // 3. Pollux Host Config (every toggle persists immediately on first tap!)
                 Section("Pollux Host 连接（局域网 / Tailscale）") {
                     Toggle("优先连接电脑端 Pollux Host", isOn: $config.hostEnabled)
+                        .onChange(of: config.hostEnabled) { _ in
+                            persistLocalSettings(notice: config.hostEnabled ? "已开启优先连接 Pollux Host。" : "已关闭 Pollux Host 连接。")
+                        }
                     if config.hostEnabled {
-                        TextField("Host IP（如 192.168.1.10 或 Tailscale IP）", text: $config.hostIp)
+                        TextField("Host IP（如 176.172.1.17 或 Tailscale IP）", text: $config.hostIp)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -181,19 +182,27 @@ struct ContentView: View {
                         TextField("设备 ID（默认 iphone）", text: $config.deviceId)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Toggle("向 Host 发送压缩截图（关闭则仅发离线 OCR，本地模型更省时）", isOn: $config.hostSupportsVision)
-                        Toggle("深度思考模式（开=满血思考更准；关=极速快答 ~7 秒）", isOn: $config.deepThinkingEnabled)
+                        Toggle("向 Host 发送压缩截图（关=仅发绿气泡离线 OCR）", isOn: $config.hostSupportsVision)
+                            .onChange(of: config.hostSupportsVision) { _ in
+                                persistLocalSettings(notice: config.hostSupportsVision
+                                    ? "已开启向 Host 发送压缩截图（看图+OCR）。"
+                                    : "已切为纯 OCR 极速模式（不传图片）。")
+                            }
+                        Toggle("深度思考模式（开=满血思考；关=极速快答）", isOn: $config.deepThinkingEnabled)
                             .onChange(of: config.deepThinkingEnabled) { _ in
-                                saveConfig(customNotice: config.deepThinkingEnabled
-                                    ? "已切换为「🧠 深度思考」（满血推理，复杂博弈更准）。"
-                                    : "已切换为「⚡ 极速快答」（跳过冗长思考，日常秒回）。")
+                                persistLocalSettings(notice: config.deepThinkingEnabled
+                                    ? "已切换为「🧠 深度思考」。"
+                                    : "已切换为「⚡ 极速快答」。")
                             }
                     }
                 }
 
-                // Direct LLM Fallback Config
+                // 4. Direct LLM Fallback Config
                 Section("手机直连 API 兜底（OpenAI 兼容）") {
                     Toggle("启用手机直连 API（脱离电脑可用）", isOn: $config.directApiEnabled)
+                        .onChange(of: config.directApiEnabled) { _ in
+                            persistLocalSettings(notice: config.directApiEnabled ? "已开启手机直连 API 兜底。" : "已关闭手机直连 API 兜底。")
+                        }
                     if config.directApiEnabled {
                         TextField("API Base URL（如 https://api.openai.com/v1）", text: $config.directApiBaseUrl)
                             .keyboardType(.URL)
@@ -205,19 +214,20 @@ struct ContentView: View {
                         SecureField("API Key", text: $config.directApiKey)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Toggle("发送压缩截图（非多模态模型请关闭）", isOn: $config.directApiSupportsVision)
+                        Toggle("直连 API 发送压缩截图", isOn: $config.directApiSupportsVision)
+                            .onChange(of: config.directApiSupportsVision) { _ in
+                                persistLocalSettings(notice: config.directApiSupportsVision ? "直连 API 将附带压缩截图。" : "直连 API 仅发送文本/OCR。")
+                            }
                     }
                     TextField("参谋风格偏好（可选，如：口语简短、像朋友聊天）", text: $config.copilotPersona)
                 }
 
-                Section {
+                // 5. Explicit Save & Sync Code
+                Section("保存文本配置与同步键盘") {
                     Button {
-                        if !config.trimmedCurrentTarget.isEmpty {
-                            config.registerTarget(config.trimmedCurrentTarget)
-                        }
-                        saveConfig()
+                        persistSupportData(notice: "配置已保存并已将键盘目标白名单同步到 Host。")
                     } label: {
-                        Text("保存配置并同步到 Host")
+                        Text("保存文本设置并同步到 Host")
                             .frame(maxWidth: .infinity)
                             .fontWeight(.semibold)
                     }
@@ -226,20 +236,29 @@ struct ContentView: View {
                     Button {
                         copySyncCodeToKeyboard()
                     } label: {
-                        Text("复制配置码给键盘（切键盘点「导入配置」即永久同步）")
+                        Text("复制配置码给键盘（修改 IP/开关后在键盘点「同步」即可）")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
-
-                    if !feedbackMessage.isEmpty {
-                        Text(feedbackMessage)
-                            .font(.caption)
-                            .foregroundStyle(.blue)
-                    }
                 }
 
-                // Self-test section
-                Section("立即测试参谋（测试结果会自动同步到键盘）") {
+                // 6. Setup Guide
+                Section("启用引导") {
+                    Button("打开系统设置（添加键盘 → 开启允许完全访问）") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    Button("允许完成通知（敲背面后横幅提示）") {
+                        requestNotificationPermission()
+                    }
+                    Text("轻点背面绑定：在 Apple「快捷指令」新建指令 → ①「截屏」→ ②「Pollux 看屏参谋」（长按选取绑定上一步截屏，关闭运行时显示）→ 设置→辅助功能→触控→轻点背面 绑定。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                // 7. Self-test section
+                Section("调试与自测") {
                     TextField("可选补充意图（如：礼貌婉拒 / 简短回答）", text: $testHint)
 
                     PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
@@ -247,7 +266,7 @@ struct ContentView: View {
                     }
                     .onChange(of: selectedPhotoItem) { newItem in
                         guard let item = newItem else { return }
-                        saveConfig()
+                        persistLocalSettings(notice: nil)
                         Task {
                             if let data = try? await item.loadTransferable(type: Data.self) {
                                 await CopilotAdvisorEngine.shared.requestAdvice(
@@ -257,13 +276,15 @@ struct ContentView: View {
                                     userHint: testHint,
                                     sourceDesc: "相册截图测试"
                                 )
-                                snapshot = PolluxSharedStore.shared.loadSnapshot()
+                                await MainActor.run {
+                                    snapshot = PolluxSharedStore.shared.loadSnapshot()
+                                }
                             }
                         }
                     }
 
                     Button {
-                        saveConfig()
+                        persistLocalSettings(notice: nil)
                         let clip = UIPasteboard.general.string ?? ""
                         Task {
                             await CopilotAdvisorEngine.shared.requestAdvice(
@@ -273,14 +294,16 @@ struct ContentView: View {
                                 userHint: testHint,
                                 sourceDesc: "剪贴板测试"
                             )
-                            snapshot = PolluxSharedStore.shared.loadSnapshot()
+                            await MainActor.run {
+                                snapshot = PolluxSharedStore.shared.loadSnapshot()
+                            }
                         }
                     } label: {
                         Label("用当前剪贴板文字测试参谋", systemImage: "doc.on.clipboard")
                     }
                 }
 
-                // Latest Advice Preview
+                // 8. Latest Advice Preview
                 if let advice = snapshot.advice {
                     Section("最新参谋结果（\(advice.backendUsed)\(advice.targetName.isEmpty ? "" : " · 🎯\(advice.targetName)")）") {
                         Text("局势：\(advice.analysis)")
@@ -306,22 +329,8 @@ struct ContentView: View {
                                         UIPasteboard.general.string = item.text
                                         feedbackMessage = "已复制「\(item.label)」到剪贴板"
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-
-                                    if !config.trimmedCurrentTarget.isEmpty && config.hasValidHost {
-                                        Button("留档") {
-                                            Task {
-                                                let (_, msg) = await CopilotAdvisorEngine.shared.archiveAdoptedReply(
-                                                    selectedText: item.text
-                                                )
-                                                feedbackMessage = msg
-                                                snapshot = PolluxSharedStore.shared.loadSnapshot()
-                                            }
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.mini)
-                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption)
                                 }
                                 Text(item.text)
                                     .font(.body)
@@ -331,43 +340,34 @@ struct ContentView: View {
                     }
                 }
             }
-            .navigationTitle("Pollux 参谋")
+            .navigationTitle("Pollux 设置台")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("刷新") {
-                        refreshFromStoreAndHost()
+                        refreshHostReadOnlyState()
                     }
                 }
             }
             .onAppear {
-                refreshFromStoreAndHost()
+                loadInitialLocalConfig()
+                refreshHostReadOnlyState()
             }
             .onChange(of: scenePhase) { newPhase in
                 if newPhase == .active {
-                    refreshFromStoreAndHost()
+                    refreshHostReadOnlyState()
                 }
             }
         }
     }
 
-    private func refreshFromStoreAndHost() {
+    private func loadInitialLocalConfig() {
         config = PolluxSharedStore.shared.loadConfig()
         hostPortText = String(config.hostPort)
         snapshot = PolluxSharedStore.shared.loadSnapshot()
-        if config.hasValidHost {
-            Task {
-                let ok = await CopilotAdvisorEngine.shared.pullLatestStateFromHost()
-                if ok {
-                    await MainActor.run {
-                        config = PolluxSharedStore.shared.loadConfig()
-                        snapshot = PolluxSharedStore.shared.loadSnapshot()
-                    }
-                }
-            }
-        }
     }
 
-    private func saveConfig(customNotice: String? = nil) {
+    /// Saves ONLY local App settings immediately (called by every Toggle so switches NEVER bounce back).
+    private func persistLocalSettings(notice: String?) {
         config.hostPort = Int(hostPortText.filter { $0.isNumber }) ?? 8766
         config.hostIp = config.hostIp.trimmingCharacters(in: .whitespacesAndNewlines)
         config.deviceId = config.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -375,36 +375,63 @@ struct ContentView: View {
         config.directApiModel = config.directApiModel.trimmingCharacters(in: .whitespacesAndNewlines)
         config.directApiKey = config.directApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         config.copilotPersona = config.copilotPersona.trimmingCharacters(in: .whitespacesAndNewlines)
-        config.currentTarget = config.trimmedCurrentTarget
         PolluxSharedStore.shared.saveConfig(config)
-        Task {
-            await CopilotAdvisorEngine.shared.pushConfigStateToHost()
+        if let n = notice {
+            feedbackMessage = n
         }
-        feedbackMessage = customNotice ?? "配置已保存并已同步到 Host。"
+    }
+
+    /// Saves settings AND pushes the keyboard target whitelist to Host (NEVER clobbers Keyboard's active target).
+    private func persistSupportData(notice: String?) {
+        persistLocalSettings(notice: notice)
+        Task {
+            await CopilotAdvisorEngine.shared.pushSupportDataToHost()
+        }
+    }
+
+    /// Pulls ONLY Host-owned state (latest advice snapshot, Keyboard's active target, full target list)
+    /// without overwriting the user's local Toggle states or TextField edits!
+    private func refreshHostReadOnlyState() {
+        snapshot = PolluxSharedStore.shared.loadSnapshot()
+        guard config.hasValidHost else { return }
+        Task {
+            let ok = await CopilotAdvisorEngine.shared.pullLatestStateFromHost()
+            if ok {
+                let latest = PolluxSharedStore.shared.loadConfig()
+                let latestSnap = PolluxSharedStore.shared.loadSnapshot()
+                await MainActor.run {
+                    config.currentTarget = latest.currentTarget
+                    config.recentTargets = latest.recentTargets
+                    if latest.hasCustomKeyboardTargets && !config.hasCustomKeyboardTargets {
+                        config.keyboardTargets = latest.keyboardTargets
+                        config.hasCustomKeyboardTargets = true
+                    }
+                    snapshot = latestSnap
+                }
+            }
+        }
     }
 
     private func copySyncCodeToKeyboard() {
-        if !config.trimmedCurrentTarget.isEmpty {
-            config.registerTarget(config.trimmedCurrentTarget)
-        }
-        saveConfig()
+        persistSupportData(notice: nil)
         let code = config.exportSyncCode()
         UIPasteboard.general.string = code
-        feedbackMessage = "已复制配置码！现在切到 Pollux 键盘点一下「导入配置」即可永久打通（以后改目标/敲背面都自动经 Host 同步）。"
+        feedbackMessage = "已复制配置码！切到 Pollux 键盘点「导入配置」或「同步」即刻生效。"
     }
 
     private func syncTargetsFromHost() {
-        saveConfig()
+        persistLocalSettings(notice: nil)
         syncingTargets = true
         Task {
             let (ok, names, err) = await CopilotAdvisorEngine.shared.syncTargetsFromHost()
+            let updated = PolluxSharedStore.shared.loadConfig()
             await MainActor.run {
                 syncingTargets = false
-                config = PolluxSharedStore.shared.loadConfig()
+                config.recentTargets = updated.recentTargets
                 if ok {
                     feedbackMessage = names.isEmpty
-                        ? "已连通 Host，但档案库目前还没有历史目标（填一个目标留档一次就会自动建立）。"
-                        : "已从 Host 同步 \(names.count) 个目标：\(names.prefix(6).joined(separator: "、"))"
+                        ? "已连通 Host，但档案库目前还没有历史目标。"
+                        : "已从 Host 同步 \(names.count) 个目标，请勾选希望出现在键盘里的常用目标。"
                 } else {
                     feedbackMessage = "同步目标失败：\(err)"
                 }

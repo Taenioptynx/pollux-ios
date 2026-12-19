@@ -8,6 +8,8 @@ import UIKit
 /// - Optionally auto-archives the adopted reply + screen context back to Pollux Host `TargetProfileStore`.
 final class KeyboardViewController: UIInputViewController {
     private let targetButton = UIButton(type: .system)
+    private let targetPickerScroll = UIScrollView()
+    private let targetPickerStack = UIStackView()
     private let statusLabel = UILabel()
     private let metaLabel = UILabel()
     private let fullAccessBanner = UILabel()
@@ -19,6 +21,8 @@ final class KeyboardViewController: UIInputViewController {
     private let thinkModeButton = UIButton(type: .system)
 
     private var suggestionActions: [Int: CopilotSuggestion] = [:]
+    private var targetPickerOptions: [String] = []
+    private var isTargetPickerExpanded = false
     private var isObservingDarwin = false
     private var hostPollTask: Task<Void, Never>? = nil
 
@@ -89,7 +93,7 @@ final class KeyboardViewController: UIInputViewController {
         targetButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
         targetButton.setContentHuggingPriority(.required, for: .horizontal)
         targetButton.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        targetButton.addTarget(self, action: #selector(handleCycleTarget), for: .touchUpInside)
+        targetButton.addTarget(self, action: #selector(handleToggleTargetPicker), for: .touchUpInside)
 
         statusLabel.text = "参谋直填"
         statusLabel.font = .systemFont(ofSize: 11, weight: .semibold)
@@ -132,6 +136,24 @@ final class KeyboardViewController: UIInputViewController {
         topBar.addArrangedSubview(syncBtn)
         topBar.addArrangedSubview(clearBtn)
         mainStack.addArrangedSubview(topBar)
+
+        // 1b. Expandable direct Target Picker Bar (toggled by tapping 🎯; shows curated whitelist from Main App)
+        targetPickerScroll.showsHorizontalScrollIndicator = false
+        targetPickerScroll.isHidden = true
+        targetPickerScroll.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        targetPickerStack.axis = .horizontal
+        targetPickerStack.alignment = .center
+        targetPickerStack.spacing = 6
+        targetPickerStack.translatesAutoresizingMaskIntoConstraints = false
+        targetPickerScroll.addSubview(targetPickerStack)
+        NSLayoutConstraint.activate([
+            targetPickerStack.topAnchor.constraint(equalTo: targetPickerScroll.topAnchor),
+            targetPickerStack.leadingAnchor.constraint(equalTo: targetPickerScroll.leadingAnchor),
+            targetPickerStack.trailingAnchor.constraint(equalTo: targetPickerScroll.trailingAnchor),
+            targetPickerStack.bottomAnchor.constraint(equalTo: targetPickerScroll.bottomAnchor),
+            targetPickerStack.heightAnchor.constraint(equalTo: targetPickerScroll.heightAnchor),
+        ])
+        mainStack.addArrangedSubview(targetPickerScroll)
 
         // 2. Full Access warning banner (hidden when granted)
         fullAccessBanner.text = "请到 设置→键盘→Pollux 开启「允许完全访问」，以同步背面截屏参谋并联网留档"
@@ -258,24 +280,59 @@ final class KeyboardViewController: UIInputViewController {
         advanceToNextInputMode()
     }
 
-    /// Cycles active target through `["(不留档)"] + recentTargets` right inside the keyboard.
-    @objc private func handleCycleTarget() {
-        var cfg = PolluxSharedStore.shared.loadConfig()
-        let options = [""] + cfg.recentTargets
-        guard options.count > 1 else {
-            statusLabel.text = "请在 Pollux App 添加目标"
-            return
+    /// Toggles the direct target picker bar showing `不留档` + curated targets allowed by Main App.
+    @objc private func handleToggleTargetPicker() {
+        isTargetPickerExpanded.toggle()
+        targetPickerScroll.isHidden = !isTargetPickerExpanded
+        if isTargetPickerExpanded {
+            let cfg = PolluxSharedStore.shared.loadConfig()
+            rebuildTargetPickerBar(cfg)
+            if cfg.activeKeyboardTargets.isEmpty {
+                statusLabel.text = "请在主 App 同步并勾选键盘目标"
+            }
         }
+    }
+
+    private func rebuildTargetPickerBar(_ cfg: CopilotConfig) {
+        targetPickerStack.arrangedSubviews.forEach { v in
+            targetPickerStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        let allowed = cfg.activeKeyboardTargets
+        targetPickerOptions = [""] + allowed
         let current = cfg.trimmedCurrentTarget
-        let idx = options.firstIndex(where: { $0.caseInsensitiveCompare(current) == .orderedSame }) ?? 0
-        let nextTarget = options[(idx + 1) % options.count]
-        cfg.currentTarget = nextTarget
+
+        for (idx, option) in targetPickerOptions.enumerated() {
+            let isSelected = option.caseInsensitiveCompare(current) == .orderedSame
+            let title = option.isEmpty ? "不留档" : option
+            let btn = UIButton(type: .system)
+            btn.setTitle(isSelected ? "✓ \(title)" : title, for: .normal)
+            btn.titleLabel?.font = isSelected ? .boldSystemFont(ofSize: 11.5) : .systemFont(ofSize: 11.5)
+            btn.setTitleColor(isSelected ? .white : UIColor(white: 0.86, alpha: 1), for: .normal)
+            btn.backgroundColor = isSelected
+                ? UIColor(red: 0.31, green: 0.275, blue: 0.898, alpha: 1.0)
+                : UIColor(red: 0.17, green: 0.20, blue: 0.29, alpha: 1.0)
+            btn.layer.cornerRadius = 12
+            btn.contentEdgeInsets = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+            btn.tag = idx
+            btn.addTarget(self, action: #selector(handleTargetPillTapped(_:)), for: .touchUpInside)
+            targetPickerStack.addArrangedSubview(btn)
+        }
+    }
+
+    @objc private func handleTargetPillTapped(_ sender: UIButton) {
+        guard sender.tag >= 0 && sender.tag < targetPickerOptions.count else { return }
+        let chosen = targetPickerOptions[sender.tag]
+        var cfg = PolluxSharedStore.shared.loadConfig()
+        cfg.currentTarget = chosen
         PolluxSharedStore.shared.saveConfig(cfg)
+        isTargetPickerExpanded = false
+        targetPickerScroll.isHidden = true
         refreshTargetButton(cfg)
-        statusLabel.text = nextTarget.isEmpty ? "已切为不留档" : "目标已切：\(nextTarget)"
+        statusLabel.text = chosen.isEmpty ? "已切为不留档" : "已切目标：\(chosen)"
         if self.hasFullAccess && cfg.hasValidHost {
             Task {
-                await CopilotAdvisorEngine.shared.pushConfigStateToHost()
+                await CopilotAdvisorEngine.shared.pushTargetSelectionToHost()
             }
         }
     }
@@ -470,6 +527,9 @@ final class KeyboardViewController: UIInputViewController {
     func refreshFromStore() {
         let cfg = PolluxSharedStore.shared.loadConfig()
         refreshTargetButton(cfg)
+        if isTargetPickerExpanded {
+            rebuildTargetPickerBar(cfg)
+        }
         refreshThinkModeButton(cfg)
         let needsConfigImport = !cfg.hasValidHost && !cfg.hasValidDirectApi
         importConfigButton.isHidden = !needsConfigImport
