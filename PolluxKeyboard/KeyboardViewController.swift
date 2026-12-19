@@ -122,9 +122,6 @@ final class KeyboardViewController: UIInputViewController {
         archiveButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         archiveButton.addTarget(self, action: #selector(handleManualArchiveDraft), for: .touchUpInside)
 
-        let clearBtn = makeToolbarButton(title: "清空", bg: UIColor(red: 0.18, green: 0.20, blue: 0.27, alpha: 1))
-        clearBtn.addTarget(self, action: #selector(handleClearDraft), for: .touchUpInside)
-
         let syncBtn = makeToolbarButton(title: "同步", bg: UIColor(red: 0.18, green: 0.20, blue: 0.27, alpha: 1))
         syncBtn.addTarget(self, action: #selector(handleManualSyncFromHost), for: .touchUpInside)
 
@@ -134,7 +131,6 @@ final class KeyboardViewController: UIInputViewController {
         topBar.addArrangedSubview(adviseButton)
         topBar.addArrangedSubview(archiveButton)
         topBar.addArrangedSubview(syncBtn)
-        topBar.addArrangedSubview(clearBtn)
         mainStack.addArrangedSubview(topBar)
 
         // 1b. Expandable direct Target Picker Bar (toggled by tapping 🎯; shows curated whitelist from Main App)
@@ -206,12 +202,11 @@ final class KeyboardViewController: UIInputViewController {
         chipsStack.addArrangedSubview(thinkModeButton)
 
         let quickChips: [(String, String)] = [
-            ("自然稳妥", "给出自然稳妥、像真人聊天的回复"),
-            ("简短直接", "回复尽量简短直接，不超过一句话"),
-            ("高情商", "用高情商、幽默缓和的方式回复"),
-            ("礼貌婉拒", "帮我礼貌委婉地拒绝，不伤和气"),
-            ("润色草稿", "请润色我输入框里的草稿，使其更自然得体"),
-            ("操作指导", "结合内容告诉我下一步应该怎么操作"),
+            ("礼貌婉拒", "请帮我礼貌委婉地拒绝，不伤和气，3 条给出不同松紧程度的婉拒说法"),
+            ("体面收尾", "想体面结束这轮聊天或对方略显敷衍，请给 3 条自然不内耗的收尾句"),
+            ("推进一步", "请帮我自然推进话题、抛一个好接的新话头或温和拉近距离"),
+            ("润色草稿", "请结合当前语境润色我输入框里的草稿，使其更自然得体、像真人随手打的"),
+            ("操作指导", "当前是非聊天或复杂页面，请重点在 next_step 告诉我下一步应该怎么操作"),
         ]
         for (idx, chip) in quickChips.enumerated() {
             let btn = UIButton(type: .system)
@@ -226,6 +221,16 @@ final class KeyboardViewController: UIInputViewController {
             btn.addTarget(self, action: #selector(handleChipTapped(_:)), for: .touchUpInside)
             chipsStack.addArrangedSubview(btn)
         }
+
+        let resetMemBtn = UIButton(type: .system)
+        resetMemBtn.setTitle("新话题", for: .normal)
+        resetMemBtn.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+        resetMemBtn.setTitleColor(UIColor(red: 0.99, green: 0.78, blue: 0.70, alpha: 1), for: .normal)
+        resetMemBtn.backgroundColor = UIColor(red: 0.27, green: 0.16, blue: 0.16, alpha: 1)
+        resetMemBtn.layer.cornerRadius = 11
+        resetMemBtn.contentEdgeInsets = UIEdgeInsets(top: 3, left: 10, bottom: 3, right: 10)
+        resetMemBtn.addTarget(self, action: #selector(handleResetShortMemory), for: .touchUpInside)
+        chipsStack.addArrangedSubview(resetMemBtn)
         mainStack.addArrangedSubview(chipsScroll)
 
         // 4. Meta analysis / next_step / error label
@@ -474,6 +479,22 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    @objc private func handleResetShortMemory() {
+        guard self.hasFullAccess else {
+            updateFullAccessBanner()
+            statusLabel.text = "需要「允许完全访问」"
+            return
+        }
+        statusLabel.text = "正在开启新话题..."
+        Task {
+            let (ok, msg) = await CopilotAdvisorEngine.shared.resetSessionOnHost()
+            await MainActor.run {
+                self.refreshFromStore()
+                self.statusLabel.text = ok ? msg : "重置失败：\(msg)"
+            }
+        }
+    }
+
     @objc private func handleQuickAdvise() {
         runKeyboardAdvise(userHint: "")
     }
@@ -489,19 +510,24 @@ final class KeyboardViewController: UIInputViewController {
             statusLabel.text = "需要「允许完全访问」"
             return
         }
-        let draft = textDocumentProxy.documentContextBeforeInput ?? ""
-        let clip = UIPasteboard.general.string ?? ""
+        let draft = (textDocumentProxy.documentContextBeforeInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawClip = (UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let clip = rawClip.hasPrefix(CopilotConfig.syncPrefix) ? "" : rawClip
+        // If user just Back-Tapped and now taps a directional rewrite chip (e.g. 礼貌婉拒 / 体面收尾),
+        // seamlessly reuse the latest Back-Tap screen context so they don't have to Back-Tap again!
+        let lastScreenContext = PolluxSharedStore.shared.loadSnapshot().advice?.contextSummary ?? ""
+        let effectiveContext = !clip.isEmpty ? clip : (draft.isEmpty ? lastScreenContext : "")
 
         adviseButton.isEnabled = false
-        statusLabel.text = "参谋思考中..."
+        statusLabel.text = userHint.isEmpty ? "参谋思考中..." : "定向重写中..."
 
         Task {
             await CopilotAdvisorEngine.shared.requestAdvice(
                 imageData: nil,
-                clipboardText: clip,
+                clipboardText: effectiveContext,
                 draftText: draft,
                 userHint: userHint,
-                sourceDesc: "键盘草稿/剪贴板"
+                sourceDesc: !clip.isEmpty || !draft.isEmpty ? "键盘草稿/剪贴板" : "复用上屏定向重写"
             )
             await MainActor.run {
                 self.adviseButton.isEnabled = true

@@ -306,6 +306,29 @@ final class HostTcpCopilotClient {
         )
     }
 
+    func resetSession(
+        config: CopilotConfig,
+        target: String,
+        timeoutSeconds: TimeInterval = 5
+    ) async -> (Bool, String) {
+        guard config.hasValidHost else {
+            return (false, "未配置 Pollux Host")
+        }
+        let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        let res = await callHostCapability(
+            config: config,
+            providerId: "copilot:host",
+            operation: "copilot.session_reset",
+            params: clean.isEmpty ? [:] : ["target": clean],
+            taskId: "ios-copilot-rst-\(UUID().uuidString.prefix(8))",
+            timeoutSeconds: timeoutSeconds
+        )
+        if res.success {
+            return (true, clean.isEmpty ? "已重置全部短记忆" : "已开新话题（清空 \(clean) 短记忆）")
+        }
+        return (false, res.error)
+    }
+
     func callHostCapability(
         config: CopilotConfig,
         providerId: String,

@@ -418,6 +418,25 @@ final class CopilotAdvisorEngine {
         return true
     }
 
+    /// Resets Host's 6-turn short-term memory for the active target (preserves long-term TargetProfileStore).
+    func resetSessionOnHost() async -> (Bool, String) {
+        let cfg = store.loadConfig()
+        let target = cfg.trimmedCurrentTarget
+        let (ok, msg) = await hostClient.resetSession(config: cfg, target: target)
+        if ok {
+            let snap = CopilotSharedSnapshot(
+                loading: false,
+                statusText: msg,
+                errorText: "",
+                advice: nil,
+                updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+            )
+            store.saveSnapshot(snap)
+            await hostClient.pushCopilotState(config: cfg, snapshot: snap, currentTarget: nil, recentTargets: nil)
+        }
+        return (ok, msg)
+    }
+
     /// Pulls known target names from Host's `TargetProfileStore` and merges them into local target catalog.
     func syncTargetsFromHost() async -> (Bool, [String], String) {
         var cfg = store.loadConfig()
